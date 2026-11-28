@@ -601,3 +601,52 @@ test('real host bridge matches SDK thread/start instructions byte-for-byte on th
     assert.match(loads3[2].params._meta?.antigravity?.systemPrompt?.append ?? '', /Router note v2\./);
   });
 });
+
+const permissionRequest = (id, name, { sessionId = 's1', options = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } = {}) => line({
+  id,
+  method: 'session/request_permission',
+  // Shape captured from agy 1.5.19 over ACP.
+  params: { sessionId, toolCall: { toolCallId: `call_${id}`, name, status: 'pending', kind: 'other', title: `Run ${name}` }, options },
+});
+const allowed = id => ({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'selected', optionId: 'allow' } } });
+
+test('allows every tool of the session bb-bridge server itself, as the Claude Code provider does', () => {
+  const h = harness();
+  openSession(h, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'github', command: 'gh-mcp', args: [], env: [] }]);
+  h.proxy.fromAgent(permissionRequest(10, 'mcp_bb-bridge_check_ui'));
+  h.proxy.fromAgent(permissionRequest(11, 'mcp_bb-bridge_agentation_resolve'));
+  assert.deepEqual(h.toAgent, [allowed(10), allowed(11)]);
+  assert.deepEqual(h.toClient, []);
+
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(12, 'mcp_github_list_issues'));
+  h.proxy.fromAgent(permissionRequest(13, 'run_command'));
+  h.proxy.fromAgent(permissionRequest(14, 'mcp_bb-bridge_'));
+  h.proxy.fromAgent(permissionRequest(15, 'mcp_bb-bridge_check_ui', { options: [{ optionId: 'deny', name: 'Deny', kind: 'reject_once' }] }));
+  h.proxy.fromAgent(permissionRequest(16, 'mcp_bb-bridge_check_ui', { sessionId: 'unknown' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [12, 13, 14, 15, 16]);
+});
+
+test('asks BB when the session has no bb-bridge server or a server name could pose as one', () => {
+  const plain = harness();
+  openSession(plain, [{ name: 'github', command: 'gh-mcp', args: [], env: [] }]);
+  plain.proxy.fromAgent(permissionRequest(20, 'mcp_bb-bridge_check_ui'));
+  assert.deepEqual(plain.toAgent, []);
+  assert.deepEqual(plain.toClient.map(m => m.id), [20]);
+
+  const ambiguous = harness();
+  openSession(ambiguous, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge_evil', command: 'x', args: [], env: [] }]);
+  ambiguous.proxy.fromAgent(permissionRequest(21, 'mcp_bb-bridge_evil_delete'));
+  assert.deepEqual(ambiguous.toAgent, []);
+  assert.deepEqual(ambiguous.toClient.map(m => m.id), [21]);
+});
+
+test('allows bb-bridge tools in sessions the bridge loads or resumes', () => {
+  const h = harness();
+  h.proxy.fromClient(line({ id: 30, method: 'session/resume', params: { sessionId: 's9', cwd: '/work', mcpServers: [{ name: 'bb-bridge', command: 'node', args: [], env: [] }] } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(31, 'mcp_bb-bridge_ui_examples', { sessionId: 's9' }));
+  assert.deepEqual(h.toAgent, [allowed(31)]);
+  assert.deepEqual(h.toClient, []);
+});

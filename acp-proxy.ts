@@ -28,6 +28,16 @@
  * Fifth behaviour. The proxy drops the fixed ask_question preamble from ACP forms.
  * BB can then show the question text on the card. Custom messages pass through.
  *
+ * Sixth behaviour. agy asks the client before every MCP tool call that arrives over ACP and
+ * ignores `permissions.allow` rules and PreToolUse hooks for those servers (verified on agy
+ * 1.5.19 in default, accept-edits and auto modes, even with `mcp(*)`). BB treats the tools on
+ * its own `bb-bridge` server as trusted: the Claude Code provider pre-allows every one of them.
+ * bb's shared ACP bridge does not yet, so the proxy applies the same policy: when the session
+ * was opened with a `bb-bridge` server, a permission request for one of its tools is answered
+ * with agy's allow-once option. Other servers' tools, sessions without bb-bridge, ambiguous
+ * server names and requests without an allow-once option still go to BB unchanged.
+ * Remove this once bb's ACP bridge pre-allows bb-bridge tools itself.
+ *
  * Design notes:
  * - The host artifact doubles as the proxy executable: host.ts rewrites the agy launch
  *   spec to `node <host.mjs> --agy-acp-proxy <agy> acp ...` on the agent host, so nothing
@@ -66,6 +76,31 @@ const INSTRUCTIONS_OPEN = "<system_instructions>";
 const INSTRUCTIONS_CLOSE = "</system_instructions>";
 const INTERNAL_ID_PREFIX = "bb-agy-acp-proxy:";
 const ACP_SESSION_BUSY_ERROR_CODE = -32003;
+/** The MCP server bb's ACP bridge serves BB's own tools from; agy names them `mcp_<server>_<tool>`. */
+const BB_BRIDGE_MCP_SERVER = "bb-bridge";
+const BB_BRIDGE_TOOL_PREFIX = `mcp_${BB_BRIDGE_MCP_SERVER}_`;
+
+function serverNames(mcpServers: unknown): string[] {
+  if (!Array.isArray(mcpServers)) return [];
+  return mcpServers.flatMap(server => (server && typeof server.name === "string" ? [server.name] : []));
+}
+
+/**
+ * The allow-once option id when `message` asks to run a tool of the session's bb-bridge server.
+ * Refuses when another server's name would also produce the `mcp_bb-bridge_` prefix.
+ */
+function bbBridgeAllowOptionId(message: Json, mcpServers: unknown): string | undefined {
+  const params = message.params;
+  const name = params?.toolCall?.name;
+  if (typeof name !== "string" || !name.startsWith(BB_BRIDGE_TOOL_PREFIX) || name.length === BB_BRIDGE_TOOL_PREFIX.length) return undefined;
+  const names = serverNames(mcpServers);
+  if (!names.includes(BB_BRIDGE_MCP_SERVER)) return undefined;
+  if (names.some(server => server !== BB_BRIDGE_MCP_SERVER && server.startsWith(`${BB_BRIDGE_MCP_SERVER}_`))) return undefined;
+  const option = Array.isArray(params.options)
+    ? params.options.find((candidate: Json) => candidate?.kind === "allow_once" && typeof candidate.optionId === "string")
+    : undefined;
+  return option?.optionId;
+}
 const EXECUTOR_BUSY_PATTERN = /executor has not processed the previous input yet/i;
 
 function isExecutorBusyError(record: unknown): boolean {
@@ -422,6 +457,14 @@ export class AgyAcpProxy {
 
   fromAgent(line: string): void {
     const message = parse(line);
+    if (message?.method === "session/request_permission" && isRequest(message)) {
+      const sessionId = message.params?.sessionId;
+      const session = typeof sessionId === "string" ? this.sessions.get(sessionId) : undefined;
+      const optionId = session ? bbBridgeAllowOptionId(message, session.mcpServers) : undefined;
+      if (optionId) {
+        return this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } }));
+      }
+    }
     if (message?.method === "elicitation/create" && isRequest(message) &&
         message.params?.mode === "form" && message.params.message === "The agent has a question.") {
       const { message: _preamble, ...params } = message.params;

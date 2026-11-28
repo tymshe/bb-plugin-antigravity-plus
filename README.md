@@ -157,6 +157,7 @@ Pick **Antigravity Provider +** (`antigravity-plus`) in BB's provider selector, 
 | Composer action | **`/plan`** | Selects Antigravity's native Plan mode ahead of Auto. Plan guides the agent to research and outline before editing. The permission picker still controls approvals. |
 | Permissions | **Accept edits** | Workspace edits run natively. Other ACP prompts follow your `acceptEditsApproval` setting (`Ask for each request` by default). |
 | Permissions | **Auto** | Antigravity reviews its own tool calls and asks you to approve escalations in BB. Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review. |
+| Permissions | **BB's own tools** | In every mode, calls to tools on BB's `bb-bridge` MCP server (such as `check_ui`) run without a prompt, as in Claude Code threads. Other MCP tools still ask. |
 | Permissions | **Full access** | BB's shared ACP bridge auto-approves every ACP permission request, including requests to run outside the CLI sandbox. |
 
 Plan is behavioral guidance. It does not enforce read-only access. The plugin hides the CLI's raw mode picker.

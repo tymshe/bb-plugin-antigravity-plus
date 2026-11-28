@@ -30,6 +30,7 @@ bb thread spawn --project "$BB_PROJECT_ID" --provider antigravity-plus --model g
 - **Auto (`--permission-mode auto`).** Antigravity reviews its own tool calls. You receive escalation prompts in BB. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review.
 - **Full access (`--permission-mode full`).** BB auto-approves ACP requests, including out-of-sandbox commands.
 - **Questions.** BB shows `ask_question` as a card with choices and free text.
+- **BB's own tools.** In every mode, the plugin approves calls to tools on BB's `bb-bridge` MCP server (such as `check_ui`) without a prompt, as BB does for Claude Code. `agy` ignores `permissions.allow` rules and hooks for MCP servers that BB passes over ACP.
 
 ## Swarms in BB
 

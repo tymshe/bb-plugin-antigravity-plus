@@ -8,6 +8,8 @@ The plugin stores 5 settings in BB settings (`autoOpenSwarmBoard`, `commandDescr
 
 In Accept edits mode, `acceptEditsApproval` defaults to `"ask"`. Set it to `"auto-in-sandbox"` to auto-approve routine requests and keep prompts for commands outside the CLI sandbox. Setting `"auto-all"` or selecting Full access allows automatic approval outside the sandbox. BB's `/plan` action guides agent behavior. It does not enforce read-only access. Only open trusted workspaces.
 
+In every mode, the plugin's ACP proxy approves permission requests for tools on BB's own `bb-bridge` MCP server. It applies only when BB opened the session with that server. Tools from any other MCP server still ask. BB's Claude Code provider allows the same tools without a prompt.
+
 Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. Antigravity reviews its own tool calls and sends escalations to you in BB. The plugin ignores `acceptEditsApproval` in Auto. When the session lacks native Auto, BB warns once per thread and falls back to Accept edits with user review.
 
 With `agy 1.5.18+`, BB sends your `ask_question` card answers to Antigravity as ACP form responses.
