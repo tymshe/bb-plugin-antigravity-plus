@@ -7,6 +7,7 @@ import { ANTIGRAVITY_ACP_DIALECT_ID, applyThreadCommandDescriptionMessage, onToo
 import { jsonlOutput, presentModeControlMessage } from "./mode-controls.ts";
 import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
+import { createSessionGrantController } from "./session-grants.ts";
 import { createSubagentController } from "./subagents.ts";
 import { BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { readSwarmBoard } from "./swarm-board.ts";
@@ -301,7 +302,7 @@ function isSandboxEscapeBadge(badge: { label?: unknown } | undefined): boolean {
   return typeof badge?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(badge.label);
 }
 
-function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
+function isCommandOrToolSandboxEscape(payload: any, threadId?: string): boolean {
   const itemId = typeof payload?.subject?.itemId === "string" ? payload.subject.itemId : null;
   if (itemId) {
     if (unscopedSandboxEscapeIds.has(itemId)) return true;
@@ -311,6 +312,11 @@ function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   if (/\b(?:outside\s+(?:of\s+)?sandbox|bypass\s*sandbox|sandbox\s+escape)\b/i.test(reason)) return true;
   if (isSandboxEscapeBadge(payload?.subject?.presentation?.badge)) return true;
   if (payload?.subject?.rawInput?.BypassSandbox === true) return true;
+  return false;
+}
+
+function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
+  if (isCommandOrToolSandboxEscape(payload, threadId)) return true;
   if (
     payload?.subject?.kind === "file_change" &&
     typeof payload.subject.writeScope === "string" &&
@@ -328,6 +334,12 @@ function replyToAcpBridge(line: string): void {
 }
 
 const subagentController = createSubagentController({ replyToBridge: replyToAcpBridge });
+const sessionGrantController = createSessionGrantController({
+  replyToBridge: replyToAcpBridge,
+  getThreadCwd: threadId => threadCwds.get(threadId),
+  isCommandOrToolSandboxEscape,
+  isBlockedApproval: message => subagentController.isSubagentApprovalForDisabledThread(message),
+});
 
 export function interceptApproval(
   line: string,
@@ -416,6 +428,9 @@ function processBridgeOutputLine(line: string): string[] {
     ? message.params.threadId
     : undefined;
   if (interceptApprovalMessage(message)) return [];
+  const sessionGrantOutcome = sessionGrantController.processOutboundMessage(message);
+  if (sessionGrantOutcome === "intercepted") return [];
+  const sessionGrantsChanged = sessionGrantOutcome === "modified";
   getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
   const modesChanged = presentModeControlMessage(message);
@@ -442,7 +457,7 @@ function processBridgeOutputLine(line: string): string[] {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
-  return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
+  return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged || sessionGrantsChanged
     ? JSON.stringify(message)
     : line];
 }
@@ -488,6 +503,7 @@ function threadLifecycles(): readonly (ThreadLifecycle | null | undefined)[] {
   return [
     hostThreadState,
     subagentController,
+    sessionGrantController,
     profileBindings,
     sessionInstructions && {
       onSessionEnded: threadId => sessionInstructions?.onSessionEnded(threadId, proxyStateDir),
@@ -670,6 +686,11 @@ export const experimental_providerBridge = {
     ensureStdoutFilter();
     let parsed: unknown;
     try { parsed = JSON.parse(line); } catch { parsed = null; }
+    const rewrittenGrantReply = sessionGrantController.handleInboundResponse(parsed);
+    if (rewrittenGrantReply !== null) {
+      experimental_acpProviderBridge.handleLine(rewrittenGrantReply);
+      return;
+    }
     // Admission checks the original launch profile before the request can change runtime state.
     const profile = getProfileBindings();
     const profileError = profile.handleRequest(parsed);

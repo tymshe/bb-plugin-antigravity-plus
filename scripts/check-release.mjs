@@ -25,7 +25,7 @@ try {
   delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
   const modules = [
     "server", "host", "acp-proxy", "background-tasks", "profile-bindings", "usage",
-    "auto-compaction", "quota-limit", "runtime-primitives",
+    "auto-compaction", "quota-limit", "runtime-primitives", "session-grants",
   ];
   execFileSync(process.execPath, [
     "--experimental-strip-types", "--input-type=module", "-e",

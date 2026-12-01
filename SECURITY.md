@@ -12,6 +12,8 @@ In every mode, the plugin's ACP proxy approves permission requests for tools on 
 
 Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. Antigravity reviews its own tool calls and sends escalations to you in BB. The plugin ignores `acceptEditsApproval` in Auto. When the session lacks native Auto, BB warns once per thread and falls back to Accept edits with user review.
 
+For approval prompts where `agy` only exposes `allow_once` and `deny`, the host bridge can offer **Allow for session** (`allow_for_session`) and enforce the grant in memory per thread until `thread/stop`, `thread/discard`, or session reset (rewriting accepted session grants back to `allow_once` for `agy`). File-change session grants display their exact target write root in BB's `Session grant` summary and never apply to sensitive paths (`.env` files, private keys, `.git/`, `.github/workflows/`, shell/agent configs, or system directories). Command session grants require an exact command and working directory match and are never offered for sandbox-escape (`BypassSandbox` / Outside of sandbox) commands or generic placeholder names. Denying a matching request revokes any overlapping session grant.
+
 With `agy 1.5.18+`, BB sends your `ask_question` card answers to Antigravity as ACP form responses.
 
 The ACP proxy removes `ELECTRON_RUN_AS_NODE` from the environment for both `agy acp` and its fallback `agy --version` probe.
