@@ -271,6 +271,15 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
       else if (!method.startsWith("provider/")) spec.command = agyInstallerPath(process.env);
     }
     applyProfileFlags(spec, mergedEnv);
+    // Authentication can bootstrap agy's backend before ACP session/new supplies cwd.
+    // Seed only this already-authorized session root into that initial workspace.
+    const cwd = params?.cwd;
+    if (!method.startsWith("provider/") && Array.isArray(spec.args) && spec.args[0] === "acp" &&
+        typeof cwd === "string" && isAbsoluteDirectory(cwd)) {
+      const hasCwd = spec.args.some((arg: unknown, index: number) =>
+        arg === `--add-dir=${cwd}` || (arg === "--add-dir" && spec.args[index + 1] === cwd));
+      if (!hasCwd) spec.args = [...spec.args, "--add-dir", cwd];
+    }
     if (proxyDisabled) continue;
     if (!isAgy || !proxy || method.startsWith("provider/")) continue;
     const proxyHostFile = resolveProxyLaunchFile(proxy);

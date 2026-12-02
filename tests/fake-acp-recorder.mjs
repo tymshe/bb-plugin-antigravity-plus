@@ -20,14 +20,22 @@ let stepIndex = 0;
 let prompts = 0;
 let pendingSteerPromptId = null;
 if (bridgeTest) appendFileSync(process.env.AGY_TEST_SPAWNS, appDataDir + '\n');
+if (process.env.AGY_TEST_BOOTSTRAP_RECORD) {
+  appendFileSync(process.env.AGY_TEST_BOOTSTRAP_RECORD, JSON.stringify({
+    args: process.argv.slice(2), cwd: process.cwd(),
+    electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null,
+  }) + '\n');
+}
 
 createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.RECORD_FILE) appendFileSync(process.env.RECORD_FILE, line + '\n');
   const m = JSON.parse(line);
   if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {
     protocolVersion: 1, agentCapabilities: { loadSession: true },
+    ...(process.env.AGY_TEST_BOOTSTRAP_RECORD ? { authMethods: [{ id: 'cached_token', name: 'Fake cached token' }] } : {}),
     _meta: { electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null },
   } });
+  if (m.method === 'authenticate') send({ jsonrpc: '2.0', id: m.id, result: {} });
   if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId } });
   if (['session/resume', 'session/load'].includes(m.method)) {
     if (process.env.AGY_TEST_FAIL_RESUME === '1') {
