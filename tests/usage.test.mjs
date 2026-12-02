@@ -1,12 +1,17 @@
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatBucketWindowLabel,
   normalizeAntigravityUsageOutput,
+  normalizeLanguageServerQuota,
   readAntigravityProviderUsage,
+  readAntigravityUsageViaAcp,
   registerAntigravityUsageSource,
+  resetAntigravityUsageProbeState,
 } from '../usage.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withHost } from './host-bridge-fixture.mjs';
@@ -452,4 +457,300 @@ test('a late-resolving usage fetch after dispose does not repopulate the cache',
   resolveUsage({ 'antigravity-plus': normalizeAntigravityUsageOutput(SAMPLE_USAGE_JSON).usage });
   await inflight;
   assert.equal(source.cachedResourceCount(), 0);
+});
+
+const SAMPLE_LANGUAGE_SERVER_QUOTA = {
+  response: {
+    description: 'Within each group, models share a weekly limit and a 5-hour limit.',
+    groups: [
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.9584503769874573, resetTime: '2026-11-11T18:50:51Z' },
+          { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.9029293060302734, resetTime: '2026-11-05T15:30:15Z' },
+        ],
+      },
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: '3p-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0, resetTime: '2026-11-11T22:11:24Z' },
+          { bucketId: '3p-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 1, disabled: true },
+        ],
+      },
+    ],
+  },
+};
+
+const INELIGIBLE_MESSAGE = 'Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+
+function ineligiblePrintModeError() {
+  return Object.assign(new Error('Command failed with exit code 1'), {
+    stdout: JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', error: INELIGIBLE_MESSAGE, finished_reason: 'error' }),
+    stderr: `Error: ${INELIGIBLE_MESSAGE}\n`,
+  });
+}
+
+test('normalizes the agy acp language server quota summary like agy -p /usage', () => {
+  const parsed = providerUsageResultSchema.parse(normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA));
+  assert.equal(parsed.usage.status, 'ok');
+  assert.deepEqual(parsed.usage.windows, [
+    { label: 'Gemini 5h', usedPercent: 10, resetsAt: '2026-11-05T15:30:15.000Z', kind: 'custom', model: null },
+    { label: 'Gemini 7d', usedPercent: 4, resetsAt: '2026-11-11T18:50:51.000Z', kind: 'custom', model: null },
+    { label: 'Claude/GPT 7d', usedPercent: 100, resetsAt: '2026-11-11T22:11:24.000Z', kind: 'custom', model: null },
+  ]);
+  assert.equal(normalizeLanguageServerQuota({ groups: [] }), null);
+});
+
+test('falls back to agy acp when print mode rejects the account as ineligible', async () => {
+  let acpCalls = 0;
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw ineligiblePrintModeError(); },
+    readViaAcp: async ({ command }) => {
+      acpCalls += 1;
+      assert.equal(command, '/usr/bin/agy');
+      return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
+    },
+  });
+  assert.equal(acpCalls, 1);
+  assert.equal(result.usage.status, 'ok');
+  assert.equal(result.usage.windows.length, 3);
+});
+
+test('reports the eligibility failure when the agy acp fallback also fails', async () => {
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw ineligiblePrintModeError(); },
+    readViaAcp: async () => null,
+  });
+  assert.equal(result.usage.status, 'error');
+  assert.match(result.usage.message, /not eligible in this machine's region/);
+});
+
+test('keeps the generic error when print mode and agy acp both fail for other reasons', async () => {
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw Object.assign(new Error('boom'), { stdout: '', stderr: '' }); },
+    readViaAcp: async () => { throw new Error('spawn failed'); },
+  });
+  assert.equal(result.usage.status, 'error');
+  assert.equal(result.usage.message, 'Antigravity CLI usage could not be collected.');
+});
+
+test('does not try agy acp for auth, API-key, or successful print-mode results', async () => {
+  const readViaAcp = async () => { throw new Error('should not be called'); };
+  const cases = [
+    [async () => { throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); }, 'unauthenticated'],
+    [async () => { throw Object.assign(new Error('OAuth session expired: invalid_grant'), { stdout: '', stderr: '' }); }, 'expired'],
+    [async () => { throw Object.assign(new Error('Using GEMINI_API_KEY; no account quota available'), { stdout: '', stderr: '' }); }, 'error'],
+    [async () => ({ stdout: SAMPLE_USAGE_JSON, stderr: '' }), 'ok'],
+  ];
+  for (const [execFile, status] of cases) {
+    const result = await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile, readViaAcp });
+    assert.equal(result.usage.status, status);
+  }
+});
+
+beforeEach(() => resetAntigravityUsageProbeState());
+
+function fakeClock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, advance: ms => { t += ms; } };
+}
+
+test('gives the agy acp fallback only what is left of the usage budget', async () => {
+  const clock = fakeClock();
+  let printTimeout;
+  let acpTimeout;
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    now: clock.now,
+    execFile: async (_cmd, _args, opts) => {
+      printTimeout = opts.timeout;
+      clock.advance(4_000);
+      throw ineligiblePrintModeError();
+    },
+    readViaAcp: async ({ timeoutMs }) => {
+      acpTimeout = timeoutMs;
+      return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
+    },
+  });
+  assert.equal(result.usage.status, 'ok');
+  assert.equal(printTimeout, 15_000);
+  assert.equal(acpTimeout, 21_000);
+});
+
+test('skips the agy acp fallback when print mode used up the budget', async () => {
+  const clock = fakeClock();
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    now: clock.now,
+    budgetMs: 16_000,
+    execFile: async () => { clock.advance(14_000); throw ineligiblePrintModeError(); },
+    readViaAcp: async () => { throw new Error('should not be called'); },
+  });
+  assert.equal(result.usage.status, 'error');
+  assert.match(result.usage.message, /not eligible in this machine's region/);
+});
+
+test('goes straight to agy acp after print mode was rejected for the region', async () => {
+  const clock = fakeClock();
+  let printCalls = 0;
+  const execFile = async () => { printCalls += 1; throw ineligiblePrintModeError(); };
+  const acpOk = async ({ timeoutMs }) => {
+    assert.equal(timeoutMs, 25_000);
+    return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
+  };
+  const first = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile,
+    readViaAcp: async () => normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA),
+  });
+  assert.equal(first.usage.status, 'ok');
+  assert.equal(printCalls, 1);
+
+  clock.advance(60_000);
+  const second = await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile, readViaAcp: acpOk });
+  assert.equal(second.usage.status, 'ok');
+  assert.equal(printCalls, 1);
+
+  clock.advance(31 * 60_000);
+  await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile,
+    readViaAcp: async () => normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA),
+  });
+  assert.equal(printCalls, 2, 'the remembered rejection expires');
+});
+
+test('falls back to print mode when agy acp fails after a remembered rejection', async () => {
+  await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw ineligiblePrintModeError(); },
+    readViaAcp: async () => null,
+  });
+  let acpCalls = 0;
+  const readViaAcp = async () => { acpCalls += 1; return null; };
+  const signedOut = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); },
+    readViaAcp,
+  });
+  assert.equal(signedOut.usage.status, 'unauthenticated');
+  assert.equal(acpCalls, 1);
+
+  // The rejection is forgotten once print mode stops reporting it.
+  const ok = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => ({ stdout: SAMPLE_USAGE_JSON, stderr: '' }),
+    readViaAcp,
+  });
+  assert.equal(ok.usage.status, 'ok');
+  assert.equal(acpCalls, 1);
+});
+
+test('shares one collection between concurrent usage requests', async () => {
+  let printCalls = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const execFile = async () => { printCalls += 1; await gate; return { stdout: SAMPLE_USAGE_JSON, stderr: '' }; };
+  const first = readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile });
+  const second = readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile });
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(printCalls, 1);
+  assert.equal(a.usage.status, 'ok');
+  assert.equal(b, a);
+});
+
+test('reuses a fresh successful result for 20 seconds, but not errors', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const ok = async () => { calls += 1; return { stdout: SAMPLE_USAGE_JSON, stderr: '' }; };
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  clock.advance(19_000);
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  assert.equal(calls, 1);
+  clock.advance(2_000);
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  assert.equal(calls, 2);
+
+  resetAntigravityUsageProbeState();
+  let failing = 0;
+  const signedOut = async () => { failing += 1; throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); };
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: signedOut });
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: signedOut });
+  assert.equal(failing, 2);
+});
+
+const FAKE_AGY_ACP = `
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+if (args[0] !== 'acp' || !args.includes('--disable-telemetry')) process.exit(3);
+const logFile = args[args.indexOf('--log-file') + 1];
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const message = JSON.parse(line);
+  if (message.method === 'session/new') process.exit(4);
+  if (message.method === 'session/list') {
+    appendFileSync(logFile, 'I1201 server.go:1360] Language server listening on random port at 1 for HTTPS (gRPC)\\n');
+    appendFileSync(logFile, 'I1201 server.go:1368] Language server listening on random port at ' + process.env.FAKE_LS_PORT + ' for HTTP\\n');
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.method === 'session/list' ? { sessions: [] } : {} }) + '\\n');
+});
+`;
+
+test('reads quota from the agy acp language server and stops the process', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-acp-usage-'));
+  const requests = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, body, contentType: req.headers['content-type'] });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(SAMPLE_LANGUAGE_SERVER_QUOTA));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const script = join(dir, 'fake-agy.mjs');
+    writeFileSync(script, FAKE_AGY_ACP);
+    let child;
+    const result = await readAntigravityUsageViaAcp({
+      command: 'agy',
+      cwd: dir,
+      env: { ...process.env, FAKE_LS_PORT: String(server.address().port) },
+      timeoutMs: 10_000,
+      spawn: (_command, args, options) => {
+        child = spawn(process.execPath, [script, ...args], { ...options, stdio: ['pipe', 'pipe', 'pipe'] });
+        return child;
+      },
+    });
+    assert.equal(result?.usage.status, 'ok');
+    assert.equal(result.usage.windows.length, 3);
+    assert.deepEqual(requests, [{
+      method: 'POST',
+      url: '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary',
+      body: '{}',
+      contentType: 'application/json',
+    }]);
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agy acp quota reader returns null when the process exits early', async () => {
+  const result = await readAntigravityUsageViaAcp({
+    command: process.execPath,
+    cwd: tmpdir(),
+    env: process.env,
+    timeoutMs: 5_000,
+    spawn: (_command, _args, options) => spawn(process.execPath, ['-e', 'process.exit(1)'], { ...options, stdio: ['pipe', 'pipe', 'pipe'] }),
+  });
+  assert.equal(result, null);
 });
