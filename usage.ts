@@ -3,9 +3,18 @@ import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import type { ProviderUsageResult } from "@get-bb/plugin-sdk/provider-bridge";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { resolveAntigravityCommand, resolveAntigravityProfileArgs } from "./cli.ts";
 
 const USAGE_TIMEOUT_MS = 15_000;
+const ACP_QUOTA_TIMEOUT_MS = 30_000;
+const ACP_QUOTA_KILL_GRACE_MS = 2_000;
+const ACP_QUOTA_LOG_POLL_MS = 200;
+const LANGUAGE_SERVER_QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
+const LANGUAGE_SERVER_HTTP_PORT_PATTERN = /Language server listening on random port at (\d+) for HTTP\s*$/mu;
 const USAGE_CACHE_TTL_MS = 60_000;
 const PROVIDER_ID = "antigravity-plus";
 const PLUGIN_ID = "antigravity-plus";
@@ -40,6 +49,29 @@ const agyUsageCommandSchema = z.object({
 }).passthrough();
 
 type AgyBucket = z.infer<typeof agyBucketSchema>;
+
+// `RetrieveUserQuotaSummary` from the language server embedded in `agy acp` returns the same
+// groups and buckets as `agy -p /usage`, but with proto3 JSON (camelCase) field names.
+const languageServerBucketSchema = z.object({
+  bucketId: z.string().min(1).optional(),
+  displayName: z.string().min(1),
+  window: z.string().optional(),
+  remainingFraction: z.number().optional(),
+  remainingAmount: z.number().optional(),
+  disabled: z.boolean().optional(),
+  resetTime: z.string().nullable().optional(),
+}).passthrough();
+
+const languageServerQuotaSchema = z.object({
+  response: z.object({
+    description: z.string().optional(),
+    groups: z.array(z.object({
+      displayName: z.string().min(1),
+      description: z.string().optional(),
+      buckets: z.array(languageServerBucketSchema).default([]),
+    }).passthrough()).default([]),
+  }).passthrough(),
+}).passthrough();
 
 function clampUsedPercent(remainingFraction: number): number {
   if (!Number.isFinite(remainingFraction)) return 0;
@@ -149,6 +181,30 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
     };
   }
 
+  const data = parsed.data.command.data;
+  const groups = data.groups.length ? data.groups : [{ name: null, buckets: data.buckets ?? [] }];
+  return usageResultFromGroups(groups);
+}
+
+/** Normalizes the `RetrieveUserQuotaSummary` response of the language server inside `agy acp`. */
+export function normalizeLanguageServerQuota(raw: unknown): ProviderUsageResult | null {
+  const parsed = languageServerQuotaSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  return usageResultFromGroups(parsed.data.response.groups.map(group => ({
+    name: group.displayName,
+    buckets: group.buckets.map((bucket): AgyBucket => ({
+      ...(bucket.bucketId !== undefined ? { id: bucket.bucketId } : {}),
+      name: bucket.displayName,
+      ...(bucket.window !== undefined ? { window: bucket.window } : {}),
+      ...(bucket.remainingFraction !== undefined ? { remaining_fraction: bucket.remainingFraction } : {}),
+      ...(bucket.remainingAmount !== undefined ? { remaining_amount: bucket.remainingAmount } : {}),
+      ...(bucket.disabled !== undefined ? { disabled: bucket.disabled } : {}),
+      ...(bucket.resetTime !== undefined ? { reset_time: bucket.resetTime } : {}),
+    })),
+  })));
+}
+
+function usageResultFromGroups(groups: Array<{ name: string | null; buckets: AgyBucket[] }>): ProviderUsageResult {
   const windows: Array<{
     label: string;
     usedPercent: number;
@@ -157,8 +213,6 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
     model: null;
   }> = [];
 
-  const data = parsed.data.command.data;
-  const groups = data.groups.length ? data.groups : [{ name: null, buckets: data.buckets ?? [] }];
   for (const group of groups) {
     for (const bucket of orderedUsageBuckets(group.buckets)) {
       windows.push({
@@ -219,24 +273,199 @@ function apiKeyQuotaResult(): ProviderUsageResult {
   };
 }
 
+function isIneligibleFailure(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("eligibility check failed") ||
+    lower.includes("not eligible for antigravity") ||
+    lower.includes("not currently available in your location")
+  );
+}
+
+function ineligibleResult(): ProviderUsageResult {
+  return {
+    supported: true,
+    usage: {
+      status: "error",
+      message: "Antigravity CLI print mode rejected this account as not eligible in this machine's region, so usage could not be read. Threads may still work.",
+      planLabel: null,
+      accountEmail: null,
+    },
+  };
+}
+
+export interface AcpQuotaReaderOptions {
+  command: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  spawn?: (command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
+  fetch?: typeof globalThis.fetch;
+}
+
+/**
+ * Reads quota from the language server that `agy acp` starts on localhost.
+ *
+ * `agy -p` runs an account eligibility check that ACP sessions do not, so this keeps usage
+ * working where threads work but `agy -p /usage` is rejected. `session/list` starts the
+ * language server without creating a conversation; `--log-file` reveals its HTTP port.
+ * Returns null when the quota cannot be read this way.
+ */
+export async function readAntigravityUsageViaAcp(options: AcpQuotaReaderOptions): Promise<ProviderUsageResult | null> {
+  const timeoutMs = options.timeoutMs ?? ACP_QUOTA_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const spawn = options.spawn ?? ((command, args, spawnOptions) =>
+    nodeSpawn(command, args, { ...spawnOptions, stdio: ["pipe", "pipe", "pipe"], shell: false }));
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const logDir = await mkdtemp(join(tmpdir(), "agy-usage-"));
+  const logFile = join(logDir, "acp.log");
+  let child: ChildProcessWithoutNullStreams | null = null;
+  try {
+    child = spawn(
+      options.command,
+      ["acp", "--disable-telemetry", "--log-file", logFile, ...resolveAntigravityProfileArgs(options.env)],
+      { cwd: options.cwd, env: options.env },
+    );
+    const exited = new Promise<null>(resolve => {
+      child?.once("exit", () => resolve(null));
+      child?.once("error", () => resolve(null));
+    });
+    child.stdin.on("error", () => {});
+    child.stderr.resume();
+    const responses = new Map<number, (message: Record<string, unknown>) => void>();
+    let buffered = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buffered += chunk;
+      let newline: number;
+      while ((newline = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, newline).trim();
+        buffered = buffered.slice(newline + 1);
+        if (!line) continue;
+        try {
+          const message = JSON.parse(line) as Record<string, unknown>;
+          if (typeof message.id === "number") responses.get(message.id)?.(message);
+        } catch {
+          // Ignore non-JSON output.
+        }
+      }
+    });
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const timeout = (ms: number) => new Promise<null>(resolve => {
+      const timer = setTimeout(() => resolve(null), ms);
+      timer.unref?.();
+    });
+    const request = async (id: number, method: string, params: Record<string, unknown>) => {
+      const response = new Promise<Record<string, unknown>>(resolve => responses.set(id, resolve));
+      child?.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      const message = await Promise.race([response, exited, timeout(remaining())]);
+      responses.delete(id);
+      return message && "result" in message ? message : null;
+    };
+
+    if (!await request(1, "initialize", { protocolVersion: 1, clientCapabilities: {} })) return null;
+    if (!await request(2, "session/list", {})) return null;
+
+    let port: number | null = null;
+    while (port === null && remaining() > 0) {
+      const log = await readFile(logFile, "utf8").catch(() => "");
+      const match = LANGUAGE_SERVER_HTTP_PORT_PATTERN.exec(log);
+      if (match) {
+        port = Number(match[1]);
+        break;
+      }
+      if (await Promise.race([exited.then(() => true), timeout(ACP_QUOTA_LOG_POLL_MS).then(() => false)])) return null;
+    }
+    if (port === null || !Number.isInteger(port) || port <= 0 || port > 65_535) return null;
+
+    const response = await fetchImpl(`http://127.0.0.1:${port}${LANGUAGE_SERVER_QUOTA_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Connect-Protocol-Version": "1" },
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(Math.max(1, remaining())),
+    });
+    if (!response.ok) return null;
+    return normalizeLanguageServerQuota(await response.json());
+  } catch {
+    return null;
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const running = child;
+      running.kill("SIGTERM");
+      const killTimer = setTimeout(() => running.kill("SIGKILL"), ACP_QUOTA_KILL_GRACE_MS);
+      killTimer.unref?.();
+      running.once("exit", () => clearTimeout(killTimer));
+    }
+    await rm(logDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function readAntigravityProviderUsage(options?: {
   command?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   execFile?: (...args: Parameters<typeof experimental_execHostFile>) => Promise<Awaited<ReturnType<typeof experimental_execHostFile>>>;
   resolveCommand?: (command: string, opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => string | null;
+  readViaAcp?: (options: AcpQuotaReaderOptions) => Promise<ProviderUsageResult | null>;
 }): Promise<ProviderUsageResult> {
   const command = options?.command ?? "agy";
   const cwd = options?.cwd ?? process.cwd();
   const env = sanitizeSubprocessEnv(options?.env);
   const resolveCommand = options?.resolveCommand ?? resolveAntigravityCommand;
-  const execFile = options?.execFile ?? experimental_execHostFile;
+
+  let resolvedCommand: string | null;
+  try {
+    resolvedCommand = command ? await resolveCommand(command, { cwd, env }) : null;
+  } catch {
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message: "Antigravity CLI usage could not be collected.",
+        planLabel: null,
+        accountEmail: null,
+      },
+    };
+  }
+  if (!resolvedCommand) {
+    return { supported: true, usage: { status: "not_installed" } };
+  }
+
+  const { result, diagnostics, retryable } = await readUsageViaPrintMode(resolvedCommand, cwd, env, options?.execFile);
+  if (!retryable) return result;
+
+  // Print mode can fail (for example on its eligibility check) while ACP sessions keep working.
+  const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
+  const fallback = await readViaAcp({ command: resolvedCommand, cwd, env }).catch(() => null);
+  if ((fallback?.usage as { status?: string } | undefined)?.status === "ok") return fallback as ProviderUsageResult;
+  if (isIneligibleFailure(diagnostics)) return ineligibleResult();
+  return result;
+}
+
+async function readUsageViaPrintMode(
+  resolvedCommand: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  execFileOverride?: (...args: Parameters<typeof experimental_execHostFile>) => Promise<Awaited<ReturnType<typeof experimental_execHostFile>>>,
+): Promise<{ result: ProviderUsageResult; diagnostics: string; retryable: boolean }> {
+  const execFile = execFileOverride ?? experimental_execHostFile;
+  const final = (result: ProviderUsageResult, diagnostics = "") => ({ result, diagnostics, retryable: false });
+  const genericError = (diagnostics: string) => ({
+    result: {
+      supported: true,
+      usage: {
+        status: "error",
+        message: "Antigravity CLI usage could not be collected.",
+        planLabel: null,
+        accountEmail: null,
+      },
+    } as ProviderUsageResult,
+    diagnostics,
+    retryable: true,
+  });
 
   try {
-    const resolvedCommand = command ? await resolveCommand(command, { cwd, env }) : null;
-    if (!resolvedCommand) {
-      return { supported: true, usage: { status: "not_installed" } };
-    }
     const usageArgs = ["-p", "/usage", "--output-format", "json", ...resolveAntigravityProfileArgs(env)];
     const { stdout, stderr } = await execFile(
       resolvedCommand,
@@ -251,42 +480,23 @@ export async function readAntigravityProviderUsage(options?: {
     const combined = `${stdout}\n${stderr}`;
     const normalized = normalizeAntigravityUsageOutput(stdout);
     const usage = normalized.usage as { status: string };
-    if (usage.status === "error" && isApiKeyQuotaFailure(combined)) {
-      return apiKeyQuotaResult();
-    }
-    if (usage.status === "error" && isUnauthenticatedFailure(combined)) {
-      return { supported: true, usage: { status: "unauthenticated" } };
-    }
-    if (usage.status === "error" && isExpiredFailure(combined)) {
-      return { supported: true, usage: { status: "expired" } };
-    }
-    return normalized;
+    if (usage.status !== "error") return final(normalized);
+    if (isApiKeyQuotaFailure(combined)) return final(apiKeyQuotaResult());
+    if (isUnauthenticatedFailure(combined)) return final({ supported: true, usage: { status: "unauthenticated" } });
+    if (isExpiredFailure(combined)) return final({ supported: true, usage: { status: "expired" } });
+    return { result: normalized, diagnostics: combined, retryable: true };
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-      return { supported: true, usage: { status: "not_installed" } };
+      return final({ supported: true, usage: { status: "not_installed" } });
     }
     const stdout = error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string" ? error.stdout : "";
     const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
     const message = error instanceof Error ? error.message : String(error);
     const combined = `${message}\n${stdout}\n${stderr}`;
-    if (isApiKeyQuotaFailure(combined)) {
-      return apiKeyQuotaResult();
-    }
-    if (isUnauthenticatedFailure(combined)) {
-      return { supported: true, usage: { status: "unauthenticated" } };
-    }
-    if (isExpiredFailure(combined)) {
-      return { supported: true, usage: { status: "expired" } };
-    }
-    return {
-      supported: true,
-      usage: {
-        status: "error",
-        message: "Antigravity CLI usage could not be collected.",
-        planLabel: null,
-        accountEmail: null,
-      },
-    };
+    if (isApiKeyQuotaFailure(combined)) return final(apiKeyQuotaResult());
+    if (isUnauthenticatedFailure(combined)) return final({ supported: true, usage: { status: "unauthenticated" } });
+    if (isExpiredFailure(combined)) return final({ supported: true, usage: { status: "expired" } });
+    return genericError(combined);
   }
 }
 
