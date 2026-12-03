@@ -453,3 +453,17 @@ test('a late-resolving usage fetch after dispose does not repopulate the cache',
   await inflight;
   assert.equal(source.cachedResourceCount(), 0);
 });
+
+test('epoch reset_time from an untouched bucket becomes null so bb keeps the window', () => {
+  const result = normalizeAntigravityUsageOutput(JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { groups: [{ name: 'All Models', buckets: [
+      { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+      { id: 'claude-opus', name: 'Claude Opus 5.5 (Max)', remaining_fraction: 0, reset_time: '2026-12-03T18:00:00Z' },
+    ] }] } },
+  }));
+  assert.deepEqual(result.usage.windows.map(w => [w.label, w.usedPercent, w.resetsAt]), [
+    ['All Gemini 4 Neon (XHigh)', 0, null],
+    ['All Claude Opus 5.5 (Max)', 100, '2026-12-03T18:00:00.000Z'],
+  ]);
+});

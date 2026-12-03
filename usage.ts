@@ -50,7 +50,9 @@ function clampUsedPercent(remainingFraction: number): number {
 function normalizeResetIso(resetTime: string | null | undefined): string | null {
   if (!resetTime) return null;
   const parsed = new Date(resetTime);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  // agy sends the Unix epoch when a bucket has no running window (untouched quota on Google Cloud
+  // accounts); bb hides windows whose reset is in the past, so that sentinel means "no reset".
+  return Number.isNaN(parsed.getTime()) || parsed.getTime() <= 0 ? null : parsed.toISOString();
 }
 
 function collapseWhitespace(text: string): string {
