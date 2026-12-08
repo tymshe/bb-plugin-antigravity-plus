@@ -34,9 +34,12 @@
  * its own `bb-bridge` server as trusted: the Claude Code provider pre-allows every one of them.
  * bb's shared ACP bridge does not yet, so the proxy applies the same policy: when the session
  * was opened with a `bb-bridge` server, a permission request for one of its tools is answered
- * with agy's allow-once option. Other servers' tools, sessions without bb-bridge, ambiguous
- * server names and requests without an allow-once option still go to BB unchanged.
- * Remove this once bb's ACP bridge pre-allows bb-bridge tools itself.
+ * with agy's allow-once option. agy 1.5.26 may instead load those tools lazily and ask for
+ * `call_mcp_tool` with `ServerName`/`ToolName` in `rawInput`. That form counts only when
+ * `ServerName` is exactly `bb-bridge` and `args`, if present, names the same server and tool;
+ * the title is never read. Other servers' tools, sessions without bb-bridge, ambiguous server
+ * names and requests without an allow-once option still go to BB unchanged.
+ * Remove this once bb's ACP bridge also approves lazy `call_mcp_tool` requests for bb-bridge.
  *
  * Design notes:
  * - The host artifact doubles as the proxy executable: host.ts rewrites the agy launch
@@ -84,10 +87,26 @@ const ACP_SESSION_BUSY_ERROR_CODE = -32003;
 /** The MCP server bb's ACP bridge serves BB's own tools from; agy names them `mcp_<server>_<tool>`. */
 const BB_BRIDGE_MCP_SERVER = "bb-bridge";
 const BB_BRIDGE_TOOL_PREFIX = `mcp_${BB_BRIDGE_MCP_SERVER}_`;
+const LAZY_MCP_TOOL = "call_mcp_tool";
 
 function serverNames(mcpServers: unknown): string[] {
   if (!Array.isArray(mcpServers)) return [];
   return mcpServers.flatMap(server => (server && typeof server.name === "string" ? [server.name] : []));
+}
+
+function isPlainObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function targetsBbBridge(toolCall: unknown): boolean {
+  if (!isPlainObject(toolCall) || typeof toolCall.name !== "string") return false;
+  if (toolCall.name.startsWith(BB_BRIDGE_TOOL_PREFIX)) return toolCall.name.length > BB_BRIDGE_TOOL_PREFIX.length;
+  if (toolCall.name !== LAZY_MCP_TOOL) return false;
+  const { rawInput, args } = toolCall;
+  if (!isPlainObject(rawInput) || rawInput.ServerName !== BB_BRIDGE_MCP_SERVER) return false;
+  if (typeof rawInput.ToolName !== "string" || rawInput.ToolName.trim() === "") return false;
+  return args === undefined ||
+    (isPlainObject(args) && args.ServerName === rawInput.ServerName && args.ToolName === rawInput.ToolName);
 }
 
 /**
@@ -96,8 +115,7 @@ function serverNames(mcpServers: unknown): string[] {
  */
 function bbBridgeAllowOptionId(message: Json, mcpServers: unknown): string | undefined {
   const params = message.params;
-  const name = params?.toolCall?.name;
-  if (typeof name !== "string" || !name.startsWith(BB_BRIDGE_TOOL_PREFIX) || name.length === BB_BRIDGE_TOOL_PREFIX.length) return undefined;
+  if (!targetsBbBridge(params?.toolCall)) return undefined;
   const names = serverNames(mcpServers);
   const exactMatches = names.filter(server => server === BB_BRIDGE_MCP_SERVER).length;
   if (exactMatches !== 1) return undefined;
