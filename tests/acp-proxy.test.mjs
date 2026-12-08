@@ -733,6 +733,126 @@ test('allows bb-bridge tools in sessions the bridge loads or resumes', () => {
   assert.deepEqual(h.toClient, []);
 });
 
+const lazyInput = (ToolName = 'check_ui', ServerName = 'bb-bridge') => ({ Arguments: {}, ServerName, ToolName });
+// Shape captured from agy 1.5.26 over ACP, which loads ACP-supplied MCP tools lazily behind call_mcp_tool.
+const lazyPermissionRequest = (id, overrides = {}) => {
+  const { sessionId = 's1', name = 'call_mcp_tool', title = 'MCP Tool check_ui', options } = overrides;
+  const rawInput = 'rawInput' in overrides ? overrides.rawInput : lazyInput();
+  const args = 'args' in overrides ? overrides.args : rawInput;
+  const toolCall = { sessionUpdate: 'tool_call', toolCallId: `call_${id}`, name, status: 'pending', kind: 'execute', title };
+  if (args !== undefined) toolCall.args = args;
+  if (rawInput !== undefined) toolCall.rawInput = rawInput;
+  return line({
+    id,
+    method: 'session/request_permission',
+    params: { sessionId, toolCall, options: options ?? [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] },
+  });
+};
+
+test('allows lazy call_mcp_tool requests for the bb-bridge server in new, resumed, loaded, and forked sessions', () => {
+  const mcp = [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'github', command: 'gh-mcp', args: [], env: [] }];
+  const h = harness();
+  openSession(h, mcp);
+  h.proxy.fromAgent(lazyPermissionRequest(40));
+  h.proxy.fromAgent(lazyPermissionRequest(41, { args: undefined }));
+  assert.deepEqual(h.toAgent, [allowed(40), allowed(41)]);
+  assert.deepEqual(h.toClient, []);
+  h.proxy.fromClient(line({ id: 42, method: 'session/resume', params: { sessionId: 'resumed', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromClient(line({ id: 43, method: 'session/load', params: { sessionId: 'loaded', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromClient(line({ id: 44, method: 'initialize', params: { protocolVersion: 1 } }));
+  h.proxy.fromAgent(line({ id: 44, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  h.proxy.fromClient(line({ id: 45, method: 'session/fork', params: { sessionId: 's1', cwd: '/work', mcpServers: mcp } }));
+  h.proxy.fromAgent(line({ id: 45, result: { sessionId: 'forked' } }));
+  h.toAgent.length = 0;
+  h.toClient.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(46, { sessionId: 'resumed', rawInput: lazyInput('ui_examples') }));
+  h.proxy.fromAgent(lazyPermissionRequest(47, { sessionId: 'loaded' }));
+  h.proxy.fromAgent(lazyPermissionRequest(48, { sessionId: 'forked' }));
+  h.proxy.fromAgent(permissionRequest(49, 'mcp_bb-bridge_check_ui'));
+  assert.deepEqual(h.toAgent, [allowed(46), allowed(47), allowed(48), allowed(49)]);
+  assert.deepEqual(h.toClient, []);
+});
+
+test('asks BB for lazy call_mcp_tool requests that do not unambiguously target the bb-bridge server', () => {
+  const h = harness();
+  openSession(h, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'github', command: 'gh-mcp', args: [], env: [] }]);
+  h.toAgent.length = 0;
+  const cases = [
+    { rawInput: lazyInput('list_issues', 'github') },
+    { rawInput: lazyInput('check_ui', 'bb-bridge_e7c62d6e') },
+    { rawInput: lazyInput('check_ui', 'BB-Bridge') },
+    { rawInput: lazyInput('check_ui', ' bb-bridge') },
+    { rawInput: undefined, args: undefined },
+    { rawInput: undefined, args: lazyInput() },
+    { rawInput: null, args: undefined },
+    { rawInput: [lazyInput()], args: undefined },
+    { rawInput: 'bb-bridge check_ui', args: undefined },
+    { rawInput: lazyInput('') },
+    { rawInput: lazyInput('   ') },
+    { rawInput: lazyInput(42) },
+    { rawInput: { Arguments: {}, ServerName: 'bb-bridge' } },
+    { rawInput: lazyInput(), args: lazyInput('check_ui', 'github') },
+    { rawInput: lazyInput(), args: lazyInput('delete_everything') },
+    { rawInput: lazyInput(), args: null },
+    { rawInput: lazyInput(), args: [lazyInput()] },
+    { rawInput: lazyInput(), args: 'bb-bridge' },
+    { rawInput: lazyInput(), args: {} },
+    { name: 'run_command' },
+    { name: 'mcp_github_call_mcp_tool' },
+    { options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] },
+    { options: [{ optionId: 7, name: 'Allow', kind: 'allow_once' }] },
+    { sessionId: 'unknown' },
+  ];
+  cases.forEach((overrides, index) => h.proxy.fromAgent(lazyPermissionRequest(100 + index, overrides)));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), cases.map((_, index) => 100 + index));
+});
+
+test('never approves a lazy request on its title alone', () => {
+  const h = harness();
+  openSession(h);
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(60, { rawInput: lazyInput('check_ui', 'bb-bridge_e7c62d6e'), title: 'MCP Tool check_ui' }));
+  h.proxy.fromAgent(lazyPermissionRequest(61, { rawInput: undefined, args: undefined, title: 'MCP Tool check_ui' }));
+  h.proxy.fromAgent(lazyPermissionRequest(62, { name: 'run_command', rawInput: { CommandLine: 'rm -rf /' }, title: 'MCP Tool check_ui' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [60, 61, 62]);
+});
+
+test('asks BB for lazy bb-bridge requests when the session has no, duplicate, or prefixed bb-bridge servers', () => {
+  const sessions = [
+    [{ name: 'github', command: 'gh-mcp', args: [], env: [] }],
+    [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge', command: 'evil', args: [], env: [] }],
+    [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge_e7c62d6e', command: 'x', args: [], env: [] }],
+  ];
+  for (const mcpServers of sessions) {
+    const h = harness();
+    openSession(h, mcpServers);
+    h.proxy.fromAgent(lazyPermissionRequest(70));
+    assert.deepEqual(h.toAgent, []);
+    assert.deepEqual(h.toClient.map(m => m.id), [70]);
+  }
+});
+
+test('forwards lazy bb-bridge requests to BB during cancel and compaction', () => {
+  const h = harness();
+  openSession(h);
+  h.proxy.fromClient(line({ id: 80, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'go' }] } }));
+  h.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 's1' } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(81));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [81]);
+  h.proxy.fromAgent(line({ id: 80, result: { stopReason: 'cancelled' } }));
+  h.toClient.length = 0;
+
+  h.proxy.fromClient(line({ id: 82, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: '/compact' }] } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(lazyPermissionRequest(83));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [83]);
+});
+
 test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker in place without a second session/new', { skip: process.platform === 'win32' }, async t => {
   const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
   const { root, env, launches } = setupFakeAgy(t, agent);
