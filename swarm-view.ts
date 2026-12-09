@@ -1024,3 +1024,406 @@ export function computeSwarmWaterfall(
     bars,
   };
 }
+
+/** Extracts a compact 1-word model family hint (e.g. `opus`, `neon`, `hydrogen`) for mixed-model swarms. */
+export function shortModelFamilyHint(model: string | null): string | null {
+  const short = shortModelName(model);
+  if (!short) return null;
+  const base = short.split(" · ")[0]?.trim() ?? "";
+  if (!base) return null;
+  const lower = base.toLowerCase();
+  if (lower.startsWith("opus")) return "opus";
+  if (lower.startsWith("sonnet")) return "sonnet";
+  if (lower.startsWith("haiku")) return "haiku";
+  if (lower.startsWith("orch")) return "orch";
+  const gptMatch = /^(gpt-[\d.]+)/i.exec(base);
+  if (gptMatch?.[1]) return gptMatch[1].toLowerCase();
+  const firstToken = base.split("-")[0]?.trim() ?? base;
+  return firstToken.length > 0 ? firstToken.toLowerCase() : null;
+}
+
+export interface SwarmTreeWorkerNode {
+  name: string;
+  member: SwarmMember | null;
+  displayState: SwarmMemberDisplayState;
+  completedWithDone: boolean;
+  postCount: number;
+  modelHint: string | null;
+  planTaskNote: string | null;
+  doneSummary: string | null;
+  bars: SwarmWaterfallBar[];
+  durationLabel: string | null;
+  children: SwarmTreeWorkerNode[];
+}
+
+export interface SwarmTreeBranch {
+  id: string;
+  kind: "plan" | "workstream" | "unassigned";
+  title: string;
+  goal: string | null;
+  state: string | null;
+  done: number;
+  total: number;
+  agentSetLower: ReadonlySet<string>;
+  workers: SwarmTreeWorkerNode[];
+}
+
+export interface SwarmTreeModel {
+  coordinator: SwarmMember | null;
+  branches: SwarmTreeBranch[];
+  directWorkers: SwarmTreeWorkerNode[];
+  archivedWorkers: SwarmTreeWorkerNode[];
+  hasMixedModels: boolean;
+  hasAnyBranchGoal: boolean;
+  totalWorkerCount: number;
+  waterfall: SwarmWaterfallModel | null;
+}
+
+function workerLiveUrgencyGroup(state: SwarmMemberDisplayState): number {
+  if (state === "error") return 0;
+  if (state === "working") return 1;
+  if (state === "thinking") return 2;
+  if (state === "waiting") return 3;
+  return 4;
+}
+
+function collectNodeAgents(node: SwarmTreeWorkerNode, out: Set<string>): void {
+  out.add(node.name.toLowerCase());
+  for (const child of node.children) {
+    collectNodeAgents(child, out);
+  }
+}
+
+/**
+ * Unifies plan.json workstreams, view.json workstreams, worker roster, helper delegation,
+ * and aligned wave timing into one compact branching tree model.
+ */
+export function buildSwarmTreeModel(input: {
+  members: readonly SwarmMember[];
+  messages: readonly SwarmMessage[];
+  tickets: readonly SwarmBoardTicket[];
+  plan: SwarmPlan | null;
+  workstreams: readonly SwarmWorkstream[];
+  nowMs?: number;
+  nowDate?: Date;
+}): SwarmTreeModel {
+  const { members, messages, tickets, plan, workstreams } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  const nowDate = input.nowDate ?? new Date(nowMs);
+
+  const coordinator =
+    members.find((m) => m.role === "coordinator" || m.name.toLowerCase() === "coordinator") ?? null;
+  const coordLower = coordinator?.name.toLowerCase() ?? "coordinator";
+  const workerMembers = members.filter((m) => m !== coordinator);
+
+  const membersByName = new Map(members.map((m) => [m.name, m]));
+  const membersByLower = new Map<string, SwarmMember>();
+  for (const member of members) {
+    membersByLower.set(member.name.toLowerCase(), member);
+  }
+
+  const planTasksByLower = new Map<string, string>();
+  for (const [k, v] of Object.entries(plan?.tasks ?? {})) {
+    planTasksByLower.set(k.toLowerCase(), v);
+  }
+
+  const postCounts = countPostsByAgent(messages);
+  const waterfall = computeSwarmWaterfall(tickets, membersByName, nowMs, nowDate);
+  const barsByLower = new Map<string, SwarmWaterfallBar[]>();
+  for (const bar of waterfall?.bars ?? []) {
+    const lower = bar.agent.toLowerCase();
+    const list = barsByLower.get(lower);
+    if (list) list.push(bar);
+    else barsByLower.set(lower, [bar]);
+  }
+
+  const distinctModelHints = new Set<string>();
+  for (const worker of workerMembers) {
+    const hint = shortModelFamilyHint(worker.model);
+    if (hint) distinctModelHints.add(hint);
+  }
+  const hasMixedModels = distinctModelHints.size > 1;
+
+  // Detect worker-to-helper links from the first task ticket addressed to each worker.
+  const firstTaskAuthorByTargetLower = new Map<string, string>();
+  const chronologicalTickets = [...tickets].sort((a, b) => a.firstSeq - b.firstSeq);
+  for (const ticket of chronologicalTickets) {
+    if (!ticket.task || !ticket.targetAgent) continue;
+    const targetLower = ticket.targetAgent.toLowerCase();
+    if (!firstTaskAuthorByTargetLower.has(targetLower)) {
+      firstTaskAuthorByTargetLower.set(targetLower, ticket.task.agent.toLowerCase());
+    }
+  }
+
+  const helperParentByLower = new Map<string, string>();
+  for (const [targetLower, authorLower] of firstTaskAuthorByTargetLower) {
+    if (targetLower === authorLower) continue;
+    if (authorLower === coordLower || authorLower === "coordinator") continue;
+    if (!membersByLower.has(authorLower)) continue;
+    helperParentByLower.set(targetLower, authorLower);
+  }
+
+  // Break any parent cycles cleanly before constructing child maps.
+  for (const targetLower of [...helperParentByLower.keys()]) {
+    const seen = new Set<string>([targetLower]);
+    let cur = helperParentByLower.get(targetLower);
+    let hops = 0;
+    while (cur && hops < 6) {
+      if (seen.has(cur)) {
+        helperParentByLower.delete(targetLower);
+        break;
+      }
+      seen.add(cur);
+      cur = helperParentByLower.get(cur);
+      hops += 1;
+    }
+  }
+
+  const helperChildrenByParentLower = new Map<string, string[]>();
+  for (const [childLower, parentLower] of helperParentByLower) {
+    const childCanonical = membersByLower.get(childLower)?.name ?? childLower;
+    const list = helperChildrenByParentLower.get(parentLower);
+    if (list) list.push(childCanonical);
+    else helperChildrenByParentLower.set(parentLower, [childCanonical]);
+  }
+
+  const makeWorkerNode = (
+    rawName: string,
+    visited: Set<string>,
+    depth = 0,
+  ): SwarmTreeWorkerNode => {
+    const lower = rawName.toLowerCase();
+    const member = membersByLower.get(lower) ?? null;
+    const name = member?.name ?? rawName;
+    const doneSummary = getLatestDoneSummaryForAgent(name, tickets, 110);
+    let displayState: SwarmMemberDisplayState;
+    if (member) {
+      displayState = resolveSwarmMemberDisplayState(member, tickets);
+    } else if (doneSummary !== null) {
+      displayState = "done";
+    } else {
+      displayState = "waiting";
+    }
+    const completedWithDone = displayState === "done" || (displayState === "stopped" && doneSummary !== null);
+    const bars = barsByLower.get(lower) ?? [];
+    let durationLabel: string | null = null;
+    if (bars.length === 1) {
+      durationLabel = bars[0]!.durationLabel;
+    } else if (bars.length > 1) {
+      let totalRunMs = 0;
+      for (const bar of bars) {
+        if (bar.endMs >= bar.startMs) totalRunMs += bar.endMs - bar.startMs;
+      }
+      durationLabel = formatDurationCompact(0, totalRunMs) ?? bars[bars.length - 1]!.durationLabel;
+    }
+
+    const children: SwarmTreeWorkerNode[] = [];
+    if (depth < 3) {
+      const childNames = helperChildrenByParentLower.get(lower) ?? [];
+      for (const childName of childNames) {
+        const childLower = childName.toLowerCase();
+        if (visited.has(childLower)) continue;
+        visited.add(childLower);
+        children.push(makeWorkerNode(childName, visited, depth + 1));
+      }
+    }
+
+    return {
+      name,
+      member,
+      displayState,
+      completedWithDone,
+      postCount: postCounts.get(lower) ?? 0,
+      modelHint: member ? shortModelFamilyHint(member.model) : null,
+      planTaskNote: planTasksByLower.get(lower) ?? null,
+      doneSummary,
+      bars,
+      durationLabel,
+      children,
+    };
+  };
+
+  const sortBranchWorkers = (nodes: SwarmTreeWorkerNode[]): SwarmTreeWorkerNode[] =>
+    [...nodes].sort((a, b) => {
+      const urgA = workerLiveUrgencyGroup(a.displayState);
+      const urgB = workerLiveUrgencyGroup(b.displayState);
+      if (urgA !== urgB) return urgA - urgB;
+      return 0;
+    });
+
+  const filterGroups = buildSwarmFilterGroups(plan, workstreams);
+  const placedLower = new Set<string>();
+  const branches: SwarmTreeBranch[] = [];
+  let directWorkers: SwarmTreeWorkerNode[] = [];
+  let archivedWorkers: SwarmTreeWorkerNode[] = [];
+
+  const hasAnyNonStoppedWorker = workerMembers.some(
+    (w) => resolveSwarmMemberDisplayState(w, tickets) !== "stopped",
+  );
+
+  if (filterGroups.length > 0) {
+    const planThreadsById = new Map((plan?.threads ?? []).map((t) => [`plan:${t.id}`, t]));
+    for (const group of filterGroups) {
+      const nodes: SwarmTreeWorkerNode[] = [];
+      for (const agentName of group.agents) {
+        const lower = agentName.toLowerCase();
+        if (placedLower.has(lower)) continue;
+        // If this worker is a helper of another worker that will be placed in this group, let it nest under its parent.
+        const helperParent = helperParentByLower.get(lower);
+        if (helperParent && group.agentSetLower.has(helperParent)) continue;
+        const visited = new Set<string>([lower]);
+        const node = makeWorkerNode(agentName, visited);
+        nodes.push(node);
+        collectNodeAgents(node, placedLower);
+      }
+
+      const sortedNodes = sortBranchWorkers(nodes);
+      const branchAgentSet = new Set<string>(group.agentSetLower);
+      for (const node of sortedNodes) {
+        collectNodeAgents(node, branchAgentSet);
+      }
+
+      const planThread = planThreadsById.get(group.id);
+      let done = 0;
+      let total = 0;
+      if (planThread) {
+        const progress = computePlanThreadProgress(planThread, tickets, membersByName);
+        done = progress.done;
+        total = progress.total;
+      } else {
+        total = sortedNodes.length;
+        done = sortedNodes.filter((n) => n.completedWithDone || n.displayState === "stopped").length;
+      }
+
+      branches.push({
+        id: group.id,
+        kind: group.kind,
+        title: group.title,
+        goal: group.goal,
+        state: group.state,
+        done,
+        total,
+        agentSetLower: branchAgentSet,
+        workers: sortedNodes,
+      });
+    }
+
+    // Any remaining unplaced workers (not in plan/workstreams and not already nested as helper children).
+    const unplacedMembers = sortSwarmWorkersByPriority(
+      workerMembers.filter((w) => {
+        const lower = w.name.toLowerCase();
+        if (placedLower.has(lower)) return false;
+        const helperParent = helperParentByLower.get(lower);
+        if (helperParent && membersByLower.has(helperParent)) return false;
+        return true;
+      }),
+      tickets,
+    );
+
+    const liveUnplaced: SwarmTreeWorkerNode[] = [];
+    const stoppedUnplaced: SwarmTreeWorkerNode[] = [];
+    for (const member of unplacedMembers) {
+      const lower = member.name.toLowerCase();
+      if (placedLower.has(lower)) continue;
+      const visited = new Set<string>([lower]);
+      const node = makeWorkerNode(member.name, visited);
+      collectNodeAgents(node, placedLower);
+      if (hasAnyNonStoppedWorker && node.displayState === "stopped") {
+        stoppedUnplaced.push(node);
+      } else {
+        liveUnplaced.push(node);
+      }
+    }
+
+    if (liveUnplaced.length > 0) {
+      const otherSet = new Set<string>();
+      for (const node of liveUnplaced) collectNodeAgents(node, otherSet);
+      branches.push({
+        id: "unassigned",
+        kind: "unassigned",
+        title: "Other workers",
+        goal: null,
+        state: null,
+        done: liveUnplaced.filter((n) => n.completedWithDone || n.displayState === "stopped").length,
+        total: liveUnplaced.length,
+        agentSetLower: otherSet,
+        workers: liveUnplaced,
+      });
+    }
+    archivedWorkers = stoppedUnplaced;
+  } else {
+    // Ad-hoc flat swarm without plan.json: top-level workers branch directly off @coordinator.
+    const topLevelMembers = sortSwarmWorkersByPriority(
+      workerMembers.filter((w) => {
+        const lower = w.name.toLowerCase();
+        const helperParent = helperParentByLower.get(lower);
+        return !(helperParent && membersByLower.has(helperParent));
+      }),
+      tickets,
+    );
+    const { primary, archived } = partitionSwarmWorkers(topLevelMembers, tickets);
+    for (const member of primary) {
+      const lower = member.name.toLowerCase();
+      if (placedLower.has(lower)) continue;
+      const visited = new Set<string>([lower]);
+      const node = makeWorkerNode(member.name, visited);
+      collectNodeAgents(node, placedLower);
+      directWorkers.push(node);
+    }
+    for (const member of archived) {
+      const lower = member.name.toLowerCase();
+      if (placedLower.has(lower)) continue;
+      const visited = new Set<string>([lower]);
+      const node = makeWorkerNode(member.name, visited);
+      collectNodeAgents(node, placedLower);
+      archivedWorkers.push(node);
+    }
+  }
+
+  // Completeness invariant: no worker member is ever silently dropped (e.g. beyond max helper depth).
+  for (const member of workerMembers) {
+    const lower = member.name.toLowerCase();
+    if (placedLower.has(lower)) continue;
+    const node = makeWorkerNode(member.name, new Set<string>([lower]), 3);
+    placedLower.add(lower);
+    if (filterGroups.length > 0) {
+      let otherBranch = branches.find((b) => b.id === "unassigned");
+      if (!otherBranch) {
+        const otherSet = new Set<string>([lower]);
+        otherBranch = {
+          id: "unassigned",
+          kind: "unassigned",
+          title: "Other workers",
+          goal: null,
+          state: null,
+          done: node.completedWithDone || node.displayState === "stopped" ? 1 : 0,
+          total: 1,
+          agentSetLower: otherSet,
+          workers: [node],
+        };
+        branches.push(otherBranch);
+      } else {
+        otherBranch.workers.push(node);
+        otherBranch.total += 1;
+        if (node.completedWithDone || node.displayState === "stopped") otherBranch.done += 1;
+        otherBranch.agentSetLower = new Set([...otherBranch.agentSetLower, lower]);
+      }
+    } else {
+      directWorkers.push(node);
+    }
+  }
+
+  const allTreeAgents = new Set<string>(placedLower);
+  for (const w of workerMembers) allTreeAgents.add(w.name.toLowerCase());
+
+  return {
+    coordinator,
+    branches,
+    directWorkers,
+    archivedWorkers,
+    hasMixedModels,
+    hasAnyBranchGoal: branches.some((b) => Boolean(b.goal)),
+    totalWorkerCount: allTreeAgents.size,
+    waterfall,
+  };
+}

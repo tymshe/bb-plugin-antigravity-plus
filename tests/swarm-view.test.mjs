@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildBoardTickets,
   buildSwarmFilterGroups,
+  buildSwarmTreeModel,
   classifyBoardTicketStatus,
   classifyMessageTag,
   computePlanThreadProgress,
@@ -26,6 +27,7 @@ import {
   partitionSwarmWorkers,
   resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
+  shortModelFamilyHint,
   shortModelName,
   sortSwarmWorkersByPriority,
   stripLeadingDoneTag,
@@ -597,4 +599,101 @@ test("computeSwarmWaterfall models parallel Wave 1, follow-up ticks, Wave 2, liv
     [liveWorker],
   );
   assert.equal(computeSwarmWaterfall(untimed, new Map([[liveWorker.name, liveWorker]])), null);
+});
+
+test("shortModelFamilyHint and buildSwarmTreeModel unify plan branches, mixed models, wave bars, helper nesting, and archive", () => {
+  assert.equal(shortModelFamilyHint("gemini-4-neon-xhigh"), "neon");
+  assert.equal(shortModelFamilyHint("gemini-4-hydrogen-xhigh"), "hydrogen");
+  assert.equal(shortModelFamilyHint("claude-opus-5-5-high"), "opus");
+  assert.equal(shortModelFamilyHint("claude-sonnet-5-5"), "sonnet");
+  assert.equal(shortModelFamilyHint("gpt-5.2-codex-high"), "gpt-5.2");
+  assert.equal(shortModelFamilyHint(null), null);
+
+  const baseMs = Date.parse("2026-12-09T11:37:00Z");
+  const coord = member({ name: "coordinator", role: "coordinator", model: "gemini-4-neon-xhigh", turnEnded: true });
+  const wUi = member({ name: "ui-ux-auditor", model: "gemini-4-neon-xhigh", killed: true, phase: "STOPPED" });
+  const wCore = member({ name: "core-runtime-auditor", model: "gemini-4-hydrogen-xhigh", killed: true, phase: "STOPPED" });
+  const wOpus = member({ name: "opus-reviewer", model: "claude-opus-5-5-high", turnEnded: false, activity: "Read diff" });
+  const wOld = member({ name: "scratch-scout", model: "gemini-4-neon-xhigh", killed: true, phase: "STOPPED" });
+
+  const messages = [
+    msg(1, "coordinator", "@ui-ux-auditor Audit UI", { kind: "brief", time: "2026-12-09 11:37:00", timeMs: baseMs }),
+    msg(2, "coordinator", "@core-runtime-auditor Audit core", { kind: "brief", time: "2026-12-09 11:37:00", timeMs: baseMs }),
+    msg(3, "ui-ux-auditor", "@coordinator [done] UI audit done", { time: "2026-12-09 11:44:00", timeMs: baseMs + 7 * 60_000 }),
+    msg(4, "core-runtime-auditor", "@coordinator [done] Core audit done", { time: "2026-12-09 11:45:00", timeMs: baseMs + 8 * 60_000 }),
+    msg(5, "core-runtime-auditor", "@coordinator @opus-reviewer cross-check", { time: "2026-12-09 11:47:00", timeMs: baseMs + 10 * 60_000 }),
+    msg(6, "coordinator", "@opus-reviewer Wave 2 review", { kind: "brief", time: "2026-12-09 11:47:00", timeMs: baseMs + 10 * 60_000 }),
+  ];
+  const members = [coord, wUi, wCore, wOpus, wOld];
+  const tickets = buildBoardTickets(messages, members);
+  const plan = {
+    goalTitle: "Audit end to end",
+    goalLine: "Check UI, runtime, and challenge",
+    tasks: { "ui-ux-auditor": "Audit UI", "opus-reviewer": "Challenge" },
+    threads: [
+      { id: "w1", title: "Wave 1 Audits", goal: "Find leaks", tasks: ["ui-ux-auditor", "core-runtime-auditor"] },
+      { id: "w2", title: "Wave 2 Challenge", goal: null, tasks: ["opus-reviewer"] },
+    ],
+  };
+
+  const tree = buildSwarmTreeModel({
+    members,
+    messages,
+    tickets,
+    plan,
+    workstreams: [],
+    nowMs: baseMs + 15 * 60_000,
+    nowDate: new Date(2026, 11, 9, 12, 0, 0),
+  });
+
+  assert.equal(tree.coordinator?.name, "coordinator");
+  assert.equal(tree.hasMixedModels, true);
+  assert.equal(tree.hasAnyBranchGoal, true);
+  assert.equal(tree.branches.length, 2);
+  assert.equal(tree.directWorkers.length, 0);
+
+  // Wave 1 planned workers remain inside their plan branch even when killed while Wave 2 is active.
+  assert.equal(tree.branches[0].id, "plan:w1");
+  assert.equal(tree.branches[0].done, 2);
+  assert.equal(tree.branches[0].total, 2);
+  assert.deepEqual(tree.branches[0].workers.map((w) => w.name), ["ui-ux-auditor", "core-runtime-auditor"]);
+  assert.equal(tree.branches[0].workers[0].completedWithDone, true);
+  assert.equal(tree.branches[0].workers[0].modelHint, "neon");
+  assert.equal(tree.branches[0].workers[1].postCount, 2);
+  assert.equal(tree.branches[0].workers[1].bars[0].ticks.length, 1);
+
+  // Wave 2 live worker shows active state and model hint `opus`.
+  assert.equal(tree.branches[1].workers[0].name, "opus-reviewer");
+  assert.equal(tree.branches[1].workers[0].displayState, "working");
+  assert.equal(tree.branches[1].workers[0].modelHint, "opus");
+  assert.equal(tree.branches[1].workers[0].bars[0].isLive, true);
+
+  // Unplanned killed scout folds into archivedWorkers while Wave 2 is live.
+  assert.deepEqual(tree.archivedWorkers.map((w) => w.name), ["scratch-scout"]);
+
+  // Flat ad-hoc swarm (no plan.json) with uniform models and worker->helper nesting.
+  const builder = member({ name: "builder", model: "gemini-4-neon-xhigh", turnEnded: false, activity: "Build" });
+  const verifier = member({ name: "verifier", model: "gemini-4-neon-xhigh", turnEnded: true });
+  const adhocMsgs = [
+    msg(1, "coordinator", "@builder Build feature", { kind: "brief", timeMs: baseMs }),
+    msg(2, "builder", "@verifier Verify dark mode", { kind: "brief", timeMs: baseMs + 60_000 }),
+    msg(3, "verifier", "@builder [done] Verified dark mode", { timeMs: baseMs + 120_000 }),
+  ];
+  const adhocMembers = [coord, builder, verifier];
+  const adhocTickets = buildBoardTickets(adhocMsgs, adhocMembers);
+  const adhocTree = buildSwarmTreeModel({
+    members: adhocMembers,
+    messages: adhocMsgs,
+    tickets: adhocTickets,
+    plan: null,
+    workstreams: [],
+    nowMs: baseMs + 180_000,
+  });
+  assert.equal(adhocTree.hasMixedModels, false);
+  assert.equal(adhocTree.branches.length, 0);
+  assert.equal(adhocTree.directWorkers.length, 1);
+  assert.equal(adhocTree.directWorkers[0].name, "builder");
+  assert.equal(adhocTree.directWorkers[0].children.length, 1);
+  assert.equal(adhocTree.directWorkers[0].children[0].name, "verifier");
+  assert.equal(adhocTree.directWorkers[0].children[0].completedWithDone, true);
 });

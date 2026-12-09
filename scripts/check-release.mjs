@@ -599,7 +599,7 @@ for (const mod of appModules) {
 const builtAppPath = join(ROOT, "dist/app.js");
 if (existsSync(builtAppPath)) {
   const builtApp = readFileSync(builtAppPath, "utf8");
-  if (builtApp.includes("node:") || builtApp.includes("registerBuiltinProviderCoexistence")) {
+  if (/["']node:[a-z0-9_/-]+["']/.test(builtApp) || builtApp.includes("registerBuiltinProviderCoexistence")) {
     fail("Built dist/app.js leaked Node built-in references or server-only coexistence registration");
   }
 }

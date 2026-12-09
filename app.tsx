@@ -33,13 +33,10 @@ import {
 } from "./swarm-contract.ts";
 import {
   buildBoardTickets,
-  buildSwarmFilterGroups,
+  buildSwarmTreeModel,
   classifyBoardTicketStatus,
   classifyMessageTag,
-  computePlanThreadProgress,
   computeSwarmProgress,
-  computeSwarmWaterfall,
-  countPostsByAgent,
   extractMessageDateKey,
   extractMessageRecipients,
   extractMessageSummaryLine,
@@ -49,25 +46,21 @@ import {
   formatMemberStatusLabel,
   formatStepCount,
   formatSwarmHeaderSummary,
-  getLatestDoneSummaryForAgent,
   hasMultipleDates,
   isDoneStatusMessage,
   isSwarmLive,
-  partitionSwarmWorkers,
-  resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
-  shortModelName,
-  sortSwarmWorkersByPriority,
   stripLeadingDoneTag,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
   type SwarmBoardTicket,
-  type SwarmFilterGroup,
   type SwarmMemberDisplayState,
   type SwarmMessageTagKind,
   type SwarmTicketStatus,
+  type SwarmTreeBranch,
+  type SwarmTreeModel,
+  type SwarmTreeWorkerNode,
   type SwarmWaterfallBar,
-  type SwarmWaterfallModel,
 } from "./swarm-view.ts";
 import {
   ANTIGRAVITY_PROVIDER_ID,
@@ -986,186 +979,559 @@ function waterfallBarTone(state: SwarmWaterfallBar["state"]): string {
   }
 }
 
-function SwarmWaterfallStrip({
-  waterfall,
+function collectTreeWorkerNames(nodes: readonly SwarmTreeWorkerNode[], out: string[] = []): string[] {
+  for (const node of nodes) {
+    out.push(node.name);
+    if (node.children.length > 0) collectTreeWorkerNames(node.children, out);
+  }
+  return out;
+}
+
+function TreeConnector({ isLast }: { isLast: boolean }) {
+  return (
+    <span className="relative mr-1 w-3.5 shrink-0 self-stretch" aria-hidden="true">
+      <span className={`absolute left-1.5 top-0 w-px bg-border ${isLast ? "h-3" : "bottom-0"}`} />
+      <span className="absolute left-1.5 top-3 h-px w-2 bg-border" />
+    </span>
+  );
+}
+
+function SwarmTreeWorkerRow({
+  worker: node,
+  isLast,
+  hasWaterfall,
+  hasMixedModels,
   selectedAgent,
+  dimmed,
   onSelectAgent,
 }: {
-  waterfall: SwarmWaterfallModel;
+  worker: SwarmTreeWorkerNode;
+  isLast: boolean;
+  hasWaterfall: boolean;
+  hasMixedModels: boolean;
   selectedAgent: string | null;
+  dimmed: boolean;
   onSelectAgent: (agent: string | null) => void;
 }) {
+  const isSelected = selectedAgent === node.name;
+  const isRunning = node.displayState === "working" || node.displayState === "thinking";
+  const liveError = node.member && !node.member.killed ? node.member.lastError : null;
+  const liveActivity = isRunning && node.member && !node.member.killed ? node.member.activity : null;
+  const showLiveSubline = Boolean(liveError || liveActivity);
+  const stepsText = node.member && !node.member.killed ? formatStepCount(node.member.steps) : null;
+  const statusLabel = node.completedWithDone
+    ? "done"
+    : node.member
+      ? formatMemberStatusLabel(node.member)
+      : node.displayState;
+
+  const tooltip = [
+    `@${node.name}`,
+    `status: ${statusLabel}`,
+    node.member?.model ? `model: ${node.member.model}` : null,
+    node.member?.steps !== null && node.member?.steps !== undefined ? `steps: ${node.member.steps}` : null,
+    node.postCount > 1 ? `posts: ${node.postCount}` : null,
+    node.planTaskNote ? `task: ${node.planTaskNote}` : null,
+    node.doneSummary ? `result: ${node.doneSummary}` : null,
+    liveActivity ? `activity: ${liveActivity}` : null,
+    liveError ? `error: ${liveError}` : null,
+    node.member?.workspaceMode && node.member.workspaceMode !== "inherit"
+      ? `workspace: ${node.member.workspaceMode}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const durationText =
+    node.durationLabel ?? (isRunning ? "live" : node.displayState === "waiting" ? "wait" : "");
+
   return (
-    <div className="mt-2 rounded border border-border/70 bg-background/60 px-2.5 py-2">
-      <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[9.5px] text-muted-foreground">
-        <span>{waterfall.startLabel ?? ""}</span>
-        <span>{waterfall.totalDurationLabel ? `${waterfall.totalDurationLabel} span` : "Waves"}</span>
-        <span className={waterfall.hasLiveBar ? "font-medium text-emerald-600 dark:text-emerald-400" : undefined}>
-          {waterfall.endLabel ?? ""}
-        </span>
-      </div>
-      <div className="space-y-1">
-        {waterfall.bars.map((bar) => {
-          const isSelected = selectedAgent === bar.agent;
-          return (
-            <button
-              key={bar.ticketId}
-              type="button"
-              aria-pressed={isSelected}
-              onClick={() => onSelectAgent(isSelected ? null : bar.agent)}
-              className={`flex w-full items-center gap-2 rounded px-1 py-0.5 text-left transition-colors ${
-                isSelected ? "bg-accent text-foreground" : "hover:bg-accent/50"
+    <div>
+      <div className="flex items-stretch">
+        <TreeConnector isLast={isLast} />
+        <button
+          type="button"
+          aria-pressed={isSelected}
+          onClick={() => onSelectAgent(isSelected ? null : node.name)}
+          title={tooltip}
+          className={`flex min-w-0 flex-1 flex-col rounded px-1.5 text-left transition-colors ${
+            isSelected
+              ? "bg-accent text-foreground"
+              : liveError
+                ? "bg-destructive/10 text-foreground hover:bg-destructive/15"
+                : "hover:bg-accent/55"
+          } ${dimmed && !isSelected ? "opacity-50 hover:opacity-95" : ""}`}
+        >
+          <div className="flex min-h-6 items-center gap-1.5">
+            <span className="flex w-3 shrink-0 items-center justify-center">
+              {node.completedWithDone ? (
+                <span className="text-[10.5px] font-bold text-emerald-600 dark:text-emerald-400">✓</span>
+              ) : node.displayState === "error" ? (
+                <span className="text-[10.5px] font-bold text-destructive">!</span>
+              ) : (
+                <span className={`h-1.5 w-1.5 rounded-full ${memberStateDotClass(node.displayState)}`} />
+              )}
+            </span>
+            <span
+              className={`truncate text-[11px] ${
+                isSelected ? "font-semibold text-foreground" : "font-medium text-foreground"
               }`}
-              title={[
-                `@${bar.agent}`,
-                bar.state,
-                bar.durationLabel ? `duration ${bar.durationLabel}` : null,
-                bar.ticks.length > 0
-                  ? `${bar.ticks.length} follow-up ${bar.ticks.length === 1 ? "post" : "posts"}`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
             >
-              <span
-                className={`w-[126px] shrink-0 truncate font-mono text-[10px] ${
-                  isSelected ? "font-semibold text-foreground" : "text-foreground/85"
-                }`}
-              >
-                @{bar.agent}
+              @{node.name}
+            </span>
+            {node.postCount > 1 && (
+              <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[9px] font-medium text-muted-foreground">
+                {node.postCount} posts
               </span>
-              <span className="relative h-2.5 flex-1 overflow-visible rounded-sm bg-muted/70">
-                <span
-                  className={`absolute inset-y-0 rounded-sm ${waterfallBarTone(bar.state)}`}
-                  style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
-                />
-                {bar.ticks.map((tick) => (
-                  <span
-                    key={`${bar.ticketId}-t-${tick.seq}`}
-                    className="absolute inset-y-[-1px] w-1 -translate-x-1/2 rounded-full bg-foreground/80 ring-1 ring-card"
-                    style={{ left: `${tick.pct}%` }}
-                    title={`#${tick.seq}${tick.timeLabel ? ` (${tick.timeLabel})` : ""}: ${tick.label}`}
-                  />
+            )}
+            {hasMixedModels && node.modelHint && (
+              <span className="hidden shrink-0 text-[9.5px] text-muted-foreground/65 @[500px]:inline">
+                {node.modelHint}
+              </span>
+            )}
+            <span className="min-w-1 flex-1" />
+            {hasWaterfall && (
+              <span className="relative hidden h-2 w-[136px] shrink-0 overflow-visible rounded-sm bg-muted/70 @[430px]:block @[560px]:w-[172px]">
+                {node.bars.map((bar) => (
+                  <span key={bar.ticketId}>
+                    <span
+                      className={`absolute inset-y-0 rounded-sm ${waterfallBarTone(bar.state)}`}
+                      style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
+                    />
+                    {bar.ticks.map((tick) => (
+                      <span
+                        key={`${bar.ticketId}-t-${tick.seq}`}
+                        className="absolute inset-y-[-1px] w-1 -translate-x-1/2 rounded-full bg-foreground/80 ring-1 ring-card"
+                        style={{ left: `${tick.pct}%` }}
+                        title={`#${tick.seq}${tick.timeLabel ? ` (${tick.timeLabel})` : ""}: ${tick.label}`}
+                      />
+                    ))}
+                  </span>
                 ))}
               </span>
-              <span className="w-[44px] shrink-0 text-right font-mono text-[9.5px] text-muted-foreground">
-                {bar.durationLabel ?? ""}
-              </span>
-            </button>
-          );
-        })}
+            )}
+            <span
+              className={`w-[44px] shrink-0 text-right font-mono text-[9.5px] ${
+                isRunning && !node.durationLabel
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : "text-muted-foreground"
+              }`}
+            >
+              {durationText}
+            </span>
+          </div>
+
+          {showLiveSubline && (
+            <div
+              className={`flex items-center justify-between gap-2 pb-1 pl-4 text-[10px] leading-tight ${
+                liveError ? "text-destructive" : "text-muted-foreground"
+              }`}
+            >
+              <span className="truncate">↳ {liveError ?? liveActivity}</span>
+              {stepsText && <span className="shrink-0 font-mono text-[9.5px]">{stepsText} st</span>}
+            </div>
+          )}
+        </button>
       </div>
+
+      {node.children.length > 0 && (
+        <div className="relative pl-3.5">
+          {!isLast && (
+            <span
+              className="pointer-events-none absolute bottom-0 left-1.5 top-0 w-px bg-border"
+              aria-hidden="true"
+            />
+          )}
+          {node.children.map((child, idx) => (
+            <SwarmTreeWorkerRow
+              key={child.name}
+              worker={child}
+              isLast={idx === node.children.length - 1}
+              hasWaterfall={hasWaterfall}
+              hasMixedModels={hasMixedModels}
+              selectedAgent={selectedAgent}
+              dimmed={dimmed && selectedAgent !== child.name}
+              onSelectAgent={onSelectAgent}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function SwarmWorkerCard({
-  member,
-  allTickets,
-  postCount,
-  isSelected,
-  onSelect,
+function SwarmTreeOverview({
+  tree,
+  goalTitle,
+  goalLine,
+  headline,
+  progress,
+  treeExpanded,
+  onToggleTreeExpanded,
+  showBranchGoals,
+  onToggleBranchGoals,
+  archiveExpanded,
+  onToggleArchiveExpanded,
+  selectedBranchId,
+  selectedAgent,
+  onToggleBranch,
+  onSelectAgent,
+  erroredMembers,
 }: {
-  member: SwarmMember;
-  allTickets: readonly SwarmBoardTicket[];
-  postCount: number;
-  isSelected: boolean;
-  onSelect: () => void;
+  tree: SwarmTreeModel;
+  goalTitle: string | null;
+  goalLine: string | null;
+  headline: string | null;
+  progress: { done: number; total: number; percent: number };
+  treeExpanded: boolean;
+  onToggleTreeExpanded: () => void;
+  showBranchGoals: boolean;
+  onToggleBranchGoals: () => void;
+  archiveExpanded: boolean;
+  onToggleArchiveExpanded: () => void;
+  selectedBranchId: string | null;
+  selectedAgent: string | null;
+  onToggleBranch: (branch: SwarmTreeBranch) => void;
+  onSelectAgent: (agent: string | null) => void;
+  erroredMembers: readonly SwarmMember[];
 }) {
-  const displayState = resolveSwarmMemberDisplayState(member, allTickets);
-  const statusLabel = displayState === "done" ? "done" : formatMemberStatusLabel(member);
-  const doneSummary =
-    displayState === "done" || displayState === "stopped"
-      ? getLatestDoneSummaryForAgent(member.name, allTickets, 110)
-      : null;
-  const shortModel = shortModelName(member.model);
-  const stepsText = formatStepCount(member.steps);
-  const hasFooterMeta =
-    Boolean(shortModel) ||
-    postCount > 1 ||
-    (Boolean(stepsText) && !member.killed) ||
-    Boolean(member.workspaceMode && member.workspaceMode !== "inherit");
+  const hasGoalStrip = Boolean(goalTitle || headline || progress.total > 0);
+  const hasTreeBody =
+    tree.coordinator !== null ||
+    tree.branches.length > 0 ||
+    tree.directWorkers.length > 0 ||
+    tree.archivedWorkers.length > 0;
+  const hasWaterfall = tree.waterfall !== null;
+  const hasAnyFilter = Boolean(selectedBranchId || selectedAgent);
+  const hasArchiveBranch = tree.archivedWorkers.length > 0;
+
+  if (!hasGoalStrip && !hasTreeBody) return null;
+
+  const coord = tree.coordinator;
+  const coordState = coord ? resolveSwarmMemberState(coord) : null;
+  const coordSelected = coord !== null && selectedAgent === coord.name;
+  const coordStatusLabel = coord ? formatMemberStatusLabel(coord) : null;
+  const coordSteps = coord && !coord.killed ? formatStepCount(coord.steps) : null;
 
   return (
-    <button
-      type="button"
-      aria-pressed={isSelected}
-      onClick={onSelect}
-      className={`flex min-w-0 flex-col justify-between gap-0.5 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-        isSelected
-          ? "border-foreground/45 bg-accent text-foreground"
-          : displayState === "error"
-            ? "border-destructive/45 bg-destructive/10 text-foreground hover:bg-destructive/15"
-            : displayState === "done"
-              ? "border-emerald-500/25 bg-card text-foreground hover:bg-accent/60"
-              : "border-border bg-card text-foreground hover:bg-accent/60"
-      } ${member.killed ? "opacity-80" : ""}`}
-      title={[
-        `${member.name} (${member.role})`,
-        `status: ${statusLabel}`,
-        postCount > 1 ? `posts: ${postCount}` : null,
-        doneSummary ? `result: ${doneSummary}` : null,
-        member.activity ? `activity: ${member.activity}` : null,
-        member.steps !== null ? `steps: ${member.steps}` : null,
-        member.lastError ? `error: ${member.lastError}` : null,
-        member.model ? `model: ${member.model}` : null,
-        member.workspaceMode && member.workspaceMode !== "inherit" ? `workspace: ${member.workspaceMode}` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")}
-    >
-      {/* Top row: full identity + status badge */}
-      <div className="flex items-center justify-between gap-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(displayState)}`} />
-          <span className="truncate font-medium">@{member.name}</span>
-        </div>
-        {(displayState === "done" || (displayState === "stopped" && doneSummary)) && (
-          <span
-            className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${
-              displayState === "done"
-                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                : "bg-muted text-muted-foreground"
-            }`}
-          >
-            done
-          </span>
-        )}
-      </div>
-
-      {/* Middle row: 100% full-width activity or done summary */}
-      <div
-        className={`truncate text-[10.5px] leading-snug ${
-          member.lastError && !member.killed ? "text-destructive" : "text-muted-foreground"
-        }`}
-      >
-        {!member.killed && (member.lastError ?? member.activity)
-          ? (member.lastError ?? member.activity)
-          : doneSummary ?? statusLabel}
-      </div>
-
-      {/* Optional compact footer metadata (model, workspace, multi-post badge, steps) */}
-      {hasFooterMeta && (
-        <div className="flex items-center justify-between gap-2 text-[9.5px] text-muted-foreground/80">
-          <div className="flex min-w-0 items-center gap-1.5">
-            {shortModel && <span className="truncate">{shortModel}</span>}
-            {member.workspaceMode && member.workspaceMode !== "inherit" && (
-              <span className="shrink-0 rounded bg-muted/70 px-1 py-0.2 text-[9px]">
-                {member.workspaceMode}
+    <section className="@container rounded-md border border-border bg-card">
+      {hasGoalStrip && (
+        <div className="px-2.5 py-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              {(goalTitle ?? headline) && (
+                <div className="truncate text-xs font-semibold text-foreground">
+                  {goalTitle ?? headline}
+                </div>
+              )}
+              {goalLine && (
+                <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{goalLine}</p>
+              )}
+              {goalTitle && headline && headline !== goalTitle && (
+                <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{headline}</p>
+              )}
+            </div>
+            {progress.total > 0 && (
+              <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-foreground">
+                {progress.done}/{progress.total} ({progress.percent}%)
               </span>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {postCount > 1 && (
-              <span className="rounded bg-muted px-1 py-0.2 font-medium text-muted-foreground">
-                {postCount} posts
-              </span>
-            )}
-            {stepsText && !member.killed && <span className="font-mono">{stepsText} st</span>}
-          </div>
+          {progress.total > 0 && (
+            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  progress.done >= progress.total ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+                style={{ width: `${progress.percent}%` }}
+              />
+            </div>
+          )}
         </div>
       )}
-    </button>
+
+      {hasTreeBody && (
+        <div className={hasGoalStrip ? "border-t border-border/60" : undefined}>
+          {/* Tree header strip with aligned time axis */}
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
+                aria-expanded={treeExpanded}
+                onClick={onToggleTreeExpanded}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <span>{treeExpanded ? "▾" : "▸"}</span>
+                <span>
+                  {tree.totalWorkerCount > 0 ? `Swarm (${tree.totalWorkerCount})` : "Swarm"}
+                </span>
+              </button>
+              {treeExpanded && tree.hasAnyBranchGoal && (
+                <button
+                  type="button"
+                  aria-pressed={showBranchGoals}
+                  onClick={onToggleBranchGoals}
+                  className={`rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                    showBranchGoals
+                      ? "bg-accent font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                  }`}
+                  title="Show or hide workstream goal descriptions"
+                >
+                  Goals
+                </button>
+              )}
+              {hasAnyFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectAgent(null);
+                    if (selectedBranchId) {
+                      const active = tree.branches.find((b) => b.id === selectedBranchId);
+                      if (active) onToggleBranch(active);
+                    }
+                  }}
+                  className="text-[10px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                >
+                  Show all
+                </button>
+              )}
+            </div>
+
+            {treeExpanded && tree.waterfall && (
+              <div className="flex shrink-0 items-center gap-1.5 pr-1.5 font-mono text-[9.5px] text-muted-foreground/85">
+                <div className="hidden w-[136px] items-center justify-between @[430px]:flex @[560px]:w-[172px]">
+                  <span>{tree.waterfall.startLabel ?? ""}</span>
+                  <span
+                    className={
+                      tree.waterfall.hasLiveBar
+                        ? "font-medium text-emerald-600 dark:text-emerald-400"
+                        : undefined
+                    }
+                  >
+                    {tree.waterfall.endLabel ?? ""}
+                  </span>
+                </div>
+                <span className="w-[44px] text-right">
+                  {tree.waterfall.totalDurationLabel ?? ""}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {treeExpanded && (
+            <div className="px-2 pb-2">
+              {/* Root coordinator node */}
+              {coord && coordState && (
+                <button
+                  type="button"
+                  aria-pressed={coordSelected}
+                  onClick={() => onSelectAgent(coordSelected ? null : coord.name)}
+                  className={`flex min-h-6 w-full items-center justify-between gap-2 rounded px-1.5 text-left text-[11px] transition-colors ${
+                    coordSelected
+                      ? "bg-accent text-foreground"
+                      : coordState === "error"
+                        ? "bg-destructive/10 text-foreground hover:bg-destructive/15"
+                        : "hover:bg-accent/55"
+                  } ${hasAnyFilter && !coordSelected ? "opacity-60 hover:opacity-95" : ""}`}
+                  title={[
+                    `@${coord.name} (${coord.role})`,
+                    `status: ${coordStatusLabel}`,
+                    coord.activity ? `activity: ${coord.activity}` : null,
+                    coord.steps !== null ? `steps: ${coord.steps}` : null,
+                    coord.lastError ? `error: ${coord.lastError}` : null,
+                    coord.model ? `model: ${coord.model}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(coordState)}`} />
+                    <span className="shrink-0 font-medium text-foreground">@{coord.name}</span>
+                    <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[9px] text-muted-foreground">
+                      coord
+                    </span>
+                    <span
+                      className={`truncate text-[10.5px] ${
+                        coord.lastError ? "text-destructive" : "text-muted-foreground"
+                      }`}
+                    >
+                      {coord.lastError ?? coord.activity ?? coordStatusLabel}
+                    </span>
+                  </div>
+                  {coordSteps && (
+                    <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">
+                      {coordSteps} st
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {/* Branching children under coordinator */}
+              <div className={coord ? "pl-1.5" : undefined}>
+                {/* Plan / workstream grouped branches */}
+                {tree.branches.map((branch, branchIdx) => {
+                  const isLastTopItem =
+                    branchIdx === tree.branches.length - 1 && !hasArchiveBranch;
+                  const isSelectedBranch = selectedBranchId === branch.id;
+                  const branchContainsSelectedAgent =
+                    selectedAgent !== null && branch.agentSetLower.has(selectedAgent.toLowerCase());
+                  const branchDimmed =
+                    (selectedBranchId !== null && !isSelectedBranch) ||
+                    (selectedAgent !== null && !branchContainsSelectedAgent);
+                  const isDoneBranch = branch.total > 0 && branch.done >= branch.total;
+
+                  return (
+                    <div key={branch.id}>
+                      <div className="flex items-stretch">
+                        <TreeConnector isLast={isLastTopItem} />
+                        <button
+                          type="button"
+                          aria-pressed={isSelectedBranch}
+                          onClick={() => onToggleBranch(branch)}
+                          title={
+                            branch.goal
+                              ? `${branch.title} · ${branch.goal}`
+                              : `Filter board by ${branch.title}`
+                          }
+                          className={`flex min-h-6 min-w-0 flex-1 flex-col justify-center rounded px-1.5 text-left transition-colors ${
+                            isSelectedBranch
+                              ? "bg-accent text-foreground"
+                              : "hover:bg-accent/55"
+                          } ${branchDimmed ? "opacity-50 hover:opacity-95" : ""}`}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`truncate text-[11px] ${
+                                isSelectedBranch
+                                  ? "font-semibold text-foreground"
+                                  : "font-medium text-foreground/90"
+                              }`}
+                            >
+                              {branch.title}
+                            </span>
+                            {branch.total > 0 ? (
+                              <span
+                                className={`shrink-0 rounded px-1 py-0.2 font-mono text-[9.5px] font-medium ${
+                                  isDoneBranch
+                                    ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                    : "bg-muted text-muted-foreground"
+                                }`}
+                              >
+                                {branch.done}/{branch.total}
+                              </span>
+                            ) : branch.state ? (
+                              <span
+                                className={`shrink-0 rounded border px-1 py-0.2 text-[9.5px] font-medium ${workstreamStateTone(branch.state)}`}
+                              >
+                                {branch.state}
+                              </span>
+                            ) : null}
+                          </div>
+                          {showBranchGoals && branch.goal && (
+                            <span className="pb-0.5 text-[10px] leading-snug text-muted-foreground">
+                              {branch.goal}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+
+                      {branch.workers.length > 0 && (
+                        <div className="relative pl-3.5">
+                          {!isLastTopItem && (
+                            <span
+                              className="pointer-events-none absolute bottom-0 left-1.5 top-0 w-px bg-border"
+                              aria-hidden="true"
+                            />
+                          )}
+                          {branch.workers.map((worker, wIdx) => (
+                            <SwarmTreeWorkerRow
+                              key={worker.name}
+                              worker={worker}
+                              isLast={wIdx === branch.workers.length - 1}
+                              hasWaterfall={hasWaterfall}
+                              hasMixedModels={tree.hasMixedModels}
+                              selectedAgent={selectedAgent}
+                              dimmed={
+                                (selectedBranchId !== null && !isSelectedBranch) ||
+                                (selectedAgent !== null && selectedAgent !== worker.name)
+                              }
+                              onSelectAgent={onSelectAgent}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Flat ad-hoc swarm workers (no plan.json / workstreams) */}
+                {tree.directWorkers.map((worker, idx) => (
+                  <SwarmTreeWorkerRow
+                    key={worker.name}
+                    worker={worker}
+                    isLast={idx === tree.directWorkers.length - 1 && !hasArchiveBranch}
+                    hasWaterfall={hasWaterfall}
+                    hasMixedModels={tree.hasMixedModels}
+                    selectedAgent={selectedAgent}
+                    dimmed={selectedAgent !== null && selectedAgent !== worker.name}
+                    onSelectAgent={onSelectAgent}
+                  />
+                ))}
+
+                {/* Optional Archive branch for older unplanned killed workers while live */}
+                {hasArchiveBranch && (
+                  <div>
+                    <div className="flex items-stretch">
+                      <TreeConnector isLast />
+                      <button
+                        type="button"
+                        aria-expanded={archiveExpanded}
+                        onClick={onToggleArchiveExpanded}
+                        className="flex min-h-6 min-w-0 flex-1 items-center gap-1 rounded px-1.5 text-left text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground"
+                      >
+                        <span>{archiveExpanded ? "▾" : "▸"}</span>
+                        <span>Archive (+{tree.archivedWorkers.length})</span>
+                      </button>
+                    </div>
+                    {archiveExpanded && (
+                      <div className="pl-3.5">
+                        {tree.archivedWorkers.map((worker, idx) => (
+                          <SwarmTreeWorkerRow
+                            key={worker.name}
+                            worker={worker}
+                            isLast={idx === tree.archivedWorkers.length - 1}
+                            hasWaterfall={hasWaterfall}
+                            hasMixedModels={tree.hasMixedModels}
+                            selectedAgent={selectedAgent}
+                            dimmed={selectedAgent !== null && selectedAgent !== worker.name}
+                            onSelectAgent={onSelectAgent}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Keep live errors visible even if the user collapses the tree */}
+          {!treeExpanded && erroredMembers.length > 0 && (
+            <div
+              role="alert"
+              className="mx-2.5 mb-2 rounded border border-destructive/35 bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
+            >
+              {erroredMembers.map((member) => (
+                <div key={member.name} className="truncate">
+                  <span className="font-medium">@{member.name}</span> · {member.lastError}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -1178,9 +1544,8 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   const [ticketFilter, setTicketFilter] = useState<"all" | "active" | "done">("all");
   const [activeView, setActiveView] = useState<"board" | "timeline">("board");
   const [newestFirst, setNewestFirst] = useState(false);
-  const [planExpanded, setPlanExpanded] = useState(false);
-  const [wavesExpanded, setWavesExpanded] = useState(false);
-  const [workersExpanded, setWorkersExpanded] = useState(true);
+  const [treeExpanded, setTreeExpanded] = useState(true);
+  const [showBranchGoals, setShowBranchGoals] = useState(false);
   const [archiveExpanded, setArchiveExpanded] = useState(false);
   const [expandAllSignal, setExpandAllSignal] = useState<ExpandAllSignal>({ epoch: 0, expanded: false });
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -1338,9 +1703,8 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     setBoardMode("tasks");
     setTicketFilter("all");
     setActiveView("board");
-    setPlanExpanded(false);
-    setWavesExpanded(false);
-    setWorkersExpanded(true);
+    setTreeExpanded(true);
+    setShowBranchGoals(false);
     setArchiveExpanded(false);
     setExpandAllSignal({ epoch: 0, expanded: false });
     setLightboxIndex(null);
@@ -1432,29 +1796,39 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     return [...names];
   }, [data?.members, data?.messages]);
 
-  const filterGroups = useMemo(
-    () => buildSwarmFilterGroups(data?.plan ?? null, data?.workstreams ?? []),
-    [data?.plan, data?.workstreams],
+  const treeModel = useMemo(
+    () =>
+      buildSwarmTreeModel({
+        members: data?.members ?? [],
+        messages: data?.messages ?? [],
+        tickets: allTickets,
+        plan: data?.plan ?? null,
+        workstreams: data?.workstreams ?? [],
+      }),
+    [allTickets, data?.members, data?.messages, data?.plan, data?.workstreams],
   );
 
   const activeFilterGroup = useMemo(
-    () => (selectedWorkstreamId ? filterGroups.find((g) => g.id === selectedWorkstreamId) ?? null : null),
-    [filterGroups, selectedWorkstreamId],
+    () => (selectedWorkstreamId ? treeModel.branches.find((b) => b.id === selectedWorkstreamId) ?? null : null),
+    [selectedWorkstreamId, treeModel.branches],
   );
 
   const activeGroupMentionPatterns = useMemo(
-    () => (activeFilterGroup ? activeFilterGroup.agents.map((name) => swarmMentionPattern(name)) : []),
+    () =>
+      activeFilterGroup
+        ? collectTreeWorkerNames(activeFilterGroup.workers).map((name) => swarmMentionPattern(name))
+        : [],
     [activeFilterGroup],
   );
 
-  const handleToggleWorkstream = useCallback(
-    (group: SwarmFilterGroup) => {
+  const handleToggleBranch = useCallback(
+    (branch: SwarmTreeBranch) => {
       setSelectedWorkstreamId((prev) => {
-        if (prev === group.id) return null;
-        if (selectedAgent && !group.agentSetLower.has(selectedAgent.toLowerCase())) {
+        if (prev === branch.id) return null;
+        if (selectedAgent && !branch.agentSetLower.has(selectedAgent.toLowerCase())) {
           setSelectedAgent(null);
         }
-        return group.id;
+        return branch.id;
       });
     },
     [selectedAgent],
@@ -1468,11 +1842,6 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
       }
     },
     [activeFilterGroup],
-  );
-
-  const postCounts = useMemo(
-    () => countPostsByAgent(data?.messages ?? []),
-    [data?.messages],
   );
 
   const headerSummary = useMemo(
@@ -1489,26 +1858,6 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   const erroredMembers = useMemo(
     () => (data?.members ?? []).filter((member) => !member.killed && Boolean(member.lastError)),
     [data?.members],
-  );
-
-  const coordinatorMember = useMemo(
-    () => (data?.members ?? []).find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null,
-    [data?.members],
-  );
-
-  const allWorkerMembers = useMemo(() => {
-    const raw = (data?.members ?? []).filter((m) => m !== coordinatorMember);
-    return sortSwarmWorkersByPriority(raw, allTickets);
-  }, [allTickets, coordinatorMember, data?.members]);
-
-  const filteredWorkerMembers = useMemo(() => {
-    if (!activeFilterGroup) return allWorkerMembers;
-    return allWorkerMembers.filter((m) => activeFilterGroup.agentSetLower.has(m.name.toLowerCase()));
-  }, [activeFilterGroup, allWorkerMembers]);
-
-  const workerPartition = useMemo(
-    () => partitionSwarmWorkers(filteredWorkerMembers, allTickets),
-    [allTickets, filteredWorkerMembers],
   );
 
   const visibleFeedMessages = useMemo(() => {
@@ -1548,11 +1897,6 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
       return ticket.replies.some((reply) => activeFilterGroup.agentSetLower.has(reply.agent.toLowerCase()));
     });
   }, [activeFilterGroup, activeGroupMentionPatterns, allTickets]);
-
-  const waterfall = useMemo(
-    () => computeSwarmWaterfall(workstreamFilteredTickets, membersByName),
-    [membersByName, workstreamFilteredTickets],
-  );
 
   const agentFilteredTickets = useMemo(() => {
     const mention = selectedAgent ? swarmMentionPattern(selectedAgent) : null;
@@ -1642,7 +1986,6 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   }
 
   const live = isSwarmLive(data);
-  const planGroupsCount = filterGroups.length;
   const lightboxShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
   const lightboxLoaded =
     lightboxShot !== null ? screenshotCacheRef.current.get(`${threadId}:${lightboxShot.id}`) : undefined;
@@ -1710,434 +2053,25 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
 
       {/* Scrollable body */}
       <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
-        {/* Compact Goal, Progress, Interactive Plan Chips, and Collapsible Waves Waterfall */}
-        {(data.plan || data.headline || data.workstreams.length > 0 || progress.total > 0 || waterfall !== null) && (
-          <section className="rounded-md border border-border bg-card px-2.5 py-2">
-            {(data.plan?.goalTitle ?? data.headline ?? (progress.total > 0 ? "Swarm progress" : null)) && (
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  {(data.plan?.goalTitle ?? data.headline) && (
-                    <div className="truncate text-xs font-semibold text-foreground">
-                      {data.plan?.goalTitle ?? data.headline}
-                    </div>
-                  )}
-                  {data.plan?.goalLine && (
-                    <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{data.plan.goalLine}</p>
-                  )}
-                  {data.plan?.goalTitle && data.headline && data.headline !== data.plan.goalTitle && (
-                    <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{data.headline}</p>
-                  )}
-                </div>
-                {progress.total > 0 && (
-                  <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-foreground">
-                    {progress.done}/{progress.total} done ({progress.percent}%)
-                  </span>
-                )}
-              </div>
-            )}
-            {progress.total > 0 && (
-              <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${
-                    progress.done >= progress.total ? "bg-emerald-500" : "bg-amber-500"
-                  }`}
-                  style={{ width: `${progress.percent}%` }}
-                />
-              </div>
-            )}
-            {(planGroupsCount > 0 || waterfall !== null) && (
-              <div className="mt-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {planGroupsCount > 0 && (
-                    <button
-                      type="button"
-                      aria-expanded={planExpanded}
-                      onClick={() => setPlanExpanded((prev) => !prev)}
-                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                    >
-                      <span>{planExpanded ? "▾" : "▸"}</span>
-                      <span>Plan ({planGroupsCount})</span>
-                    </button>
-                  )}
-                  {waterfall !== null && (
-                    <button
-                      type="button"
-                      aria-expanded={wavesExpanded}
-                      onClick={() => setWavesExpanded((prev) => !prev)}
-                      className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium transition-colors ${
-                        wavesExpanded
-                          ? "bg-accent text-foreground"
-                          : "text-muted-foreground hover:bg-accent hover:text-foreground"
-                      }`}
-                    >
-                      <span>{wavesExpanded ? "▾" : "▸"}</span>
-                      <span>Waves</span>
-                    </button>
-                  )}
-                  {!planExpanded &&
-                    data.plan?.threads.map((group) => {
-                      const filterGroup = filterGroups.find((fg) => fg.id === `plan:${group.id}`);
-                      const isSelectedGroup = selectedWorkstreamId === `plan:${group.id}`;
-                      const gp = computePlanThreadProgress(group, allTickets, membersByName);
-                      const isDone = gp.total > 0 && gp.done >= gp.total;
-                      return (
-                        <button
-                          key={group.id}
-                          type="button"
-                          aria-pressed={isSelectedGroup}
-                          onClick={() => {
-                            if (filterGroup) handleToggleWorkstream(filterGroup);
-                          }}
-                          className={`inline-flex max-w-[220px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
-                            isSelectedGroup
-                              ? "border-foreground/50 bg-accent font-medium text-foreground ring-1 ring-foreground/20"
-                              : isDone
-                                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
-                                : "border-border/80 bg-background/70 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-                          }`}
-                          title={
-                            group.goal
-                              ? `Filter by ${group.title} · ${group.goal}`
-                              : `Filter by ${group.title}`
-                          }
-                        >
-                          <span className="truncate">{group.title}</span>
-                          {gp.total > 0 && (
-                            <span className="shrink-0 font-mono text-[9.5px] opacity-85">
-                              {gp.done}/{gp.total}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  {!planExpanded &&
-                    data.workstreams.map((ws) => {
-                      const filterGroup = filterGroups.find((fg) => fg.id === `ws:${ws.id}`);
-                      const isSelectedGroup = selectedWorkstreamId === `ws:${ws.id}`;
-                      return (
-                        <button
-                          key={ws.id}
-                          type="button"
-                          aria-pressed={isSelectedGroup}
-                          onClick={() => {
-                            if (filterGroup) handleToggleWorkstream(filterGroup);
-                          }}
-                          className={`inline-flex max-w-[200px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
-                            isSelectedGroup
-                              ? "border-foreground/50 bg-accent font-medium text-foreground ring-1 ring-foreground/20"
-                              : workstreamStateTone(ws.state)
-                          }`}
-                          title={ws.note ? `Filter by ${ws.title} · ${ws.note}` : `Filter by ${ws.title}`}
-                        >
-                          <span className="truncate">{ws.title}</span>
-                        </button>
-                      );
-                    })}
-                </div>
-                {wavesExpanded && waterfall !== null && (
-                  <SwarmWaterfallStrip
-                    waterfall={waterfall}
-                    selectedAgent={selectedAgent}
-                    onSelectAgent={handleSelectAgent}
-                  />
-                )}
-                {planExpanded && (
-                  <div className="mt-1.5 space-y-1.5">
-                    {data.plan?.threads.map((group) => {
-                      const filterGroup = filterGroups.find((fg) => fg.id === `plan:${group.id}`);
-                      const isSelectedGroup = selectedWorkstreamId === `plan:${group.id}`;
-                      const gp = computePlanThreadProgress(group, allTickets, membersByName);
-                      return (
-                        <div
-                          key={group.id}
-                          className={`rounded border px-2 py-1.5 transition-colors ${
-                            isSelectedGroup
-                              ? "border-foreground/45 bg-accent/40"
-                              : "border-border/70 bg-background/60"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              aria-pressed={isSelectedGroup}
-                              onClick={() => {
-                                if (filterGroup) handleToggleWorkstream(filterGroup);
-                              }}
-                              className="truncate text-left text-[11px] font-medium text-foreground hover:underline"
-                              title="Filter workers and board to this workstream"
-                            >
-                              {group.title}
-                            </button>
-                            {gp.total > 0 && (
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                {gp.done}/{gp.total}
-                              </span>
-                            )}
-                          </div>
-                          {group.goal && (
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">{group.goal}</div>
-                          )}
-                          {group.tasks.length > 0 && (
-                            <div className="mt-1 flex flex-wrap gap-1">
-                              {group.tasks.map((taskAgent) => {
-                                const taskMember = membersByName.get(taskAgent);
-                                const taskState = taskMember
-                                  ? resolveSwarmMemberDisplayState(taskMember, allTickets)
-                                  : null;
-                                const isSel = selectedAgent === taskAgent;
-                                return (
-                                  <button
-                                    key={taskAgent}
-                                    type="button"
-                                    aria-pressed={isSel}
-                                    onClick={() => handleSelectAgent(isSel ? null : taskAgent)}
-                                    className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-left text-[10px] transition-colors ${
-                                      isSel
-                                        ? "border-foreground/40 bg-accent text-foreground"
-                                        : "border-transparent bg-muted text-muted-foreground hover:border-border hover:text-foreground"
-                                    }`}
-                                    title={data.plan?.tasks[taskAgent]}
-                                  >
-                                    {taskState && (
-                                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(taskState)}`} />
-                                    )}
-                                    <span className="shrink-0 font-medium text-foreground">@{taskAgent}</span>
-                                    {data.plan?.tasks[taskAgent] && (
-                                      <span className="truncate">· {data.plan.tasks[taskAgent]}</span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                    {data.workstreams.map((ws) => {
-                      const filterGroup = filterGroups.find((fg) => fg.id === `ws:${ws.id}`);
-                      const isSelectedGroup = selectedWorkstreamId === `ws:${ws.id}`;
-                      return (
-                        <div
-                          key={ws.id}
-                          className={`rounded border px-2 py-1.5 transition-colors ${
-                            isSelectedGroup
-                              ? "border-foreground/45 bg-accent/40"
-                              : "border-border/70 bg-background/60"
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <button
-                              type="button"
-                              aria-pressed={isSelectedGroup}
-                              onClick={() => {
-                                if (filterGroup) handleToggleWorkstream(filterGroup);
-                              }}
-                              className="truncate text-left text-[11px] font-medium text-foreground hover:underline"
-                            >
-                              {ws.title}
-                            </button>
-                            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${workstreamStateTone(ws.state)}`}>
-                              {ws.state}
-                            </span>
-                          </div>
-                          {ws.note && <div className="mt-0.5 text-[11px] text-muted-foreground">{ws.note}</div>}
-                          {ws.owners.length > 0 && (
-                            <div className="mt-1 flex flex-wrap gap-1">
-                              {ws.owners.map((owner) => {
-                                const ownerMember = membersByName.get(owner);
-                                const ownerState = ownerMember
-                                  ? resolveSwarmMemberDisplayState(ownerMember, allTickets)
-                                  : null;
-                                const isSel = selectedAgent === owner;
-                                return (
-                                  <button
-                                    key={owner}
-                                    type="button"
-                                    aria-pressed={isSel}
-                                    onClick={() => handleSelectAgent(isSel ? null : owner)}
-                                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
-                                      isSel
-                                        ? "bg-accent font-medium text-foreground"
-                                        : "bg-muted text-muted-foreground hover:text-foreground"
-                                    }`}
-                                  >
-                                    {ownerState && (
-                                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(ownerState)}`} />
-                                    )}
-                                    <span>@{owner}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* Collapsible Workers Grid + Compact Coordinator Bar */}
-        {data.members.length > 0 && (
-          <section className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
-              <button
-                type="button"
-                aria-expanded={workersExpanded}
-                onClick={() => setWorkersExpanded((prev) => !prev)}
-                className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <span>{workersExpanded ? "▾" : "▸"}</span>
-                <span>
-                  {allWorkerMembers.length > 0
-                    ? activeFilterGroup
-                      ? `Workers (${filteredWorkerMembers.length}/${allWorkerMembers.length})`
-                      : `Workers (${allWorkerMembers.length})`
-                    : `Roster (${data.members.length})`}
-                </span>
-              </button>
-              {(selectedAgent || activeFilterGroup) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedAgent(null);
-                    setSelectedWorkstreamId(null);
-                  }}
-                  className="text-[11px] text-foreground underline underline-offset-2"
-                >
-                  Clear filter
-                  {selectedAgent
-                    ? ` (@${selectedAgent})`
-                    : activeFilterGroup
-                      ? ` (${activeFilterGroup.title})`
-                      : ""}
-                </button>
-              )}
-            </div>
-
-            {workersExpanded && (
-              <div className="space-y-1.5">
-                {coordinatorMember && !activeFilterGroup && (() => {
-                  const isSelected = selectedAgent === coordinatorMember.name;
-                  const state = resolveSwarmMemberState(coordinatorMember);
-                  const statusLabel = formatMemberStatusLabel(coordinatorMember);
-                  const shortModel = shortModelName(coordinatorMember.model);
-                  const stepsText = formatStepCount(coordinatorMember.steps);
-                  return (
-                    <button
-                      type="button"
-                      aria-pressed={isSelected}
-                      onClick={() => handleSelectAgent(isSelected ? null : coordinatorMember.name)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-                        isSelected
-                          ? "border-foreground/45 bg-accent text-foreground"
-                          : state === "error"
-                            ? "border-destructive/45 bg-destructive/10 text-foreground hover:bg-destructive/15"
-                            : "border-border bg-card/80 text-foreground hover:bg-accent/50"
-                      } ${coordinatorMember.killed ? "opacity-60" : ""}`}
-                      title={[
-                        `${coordinatorMember.name} (${coordinatorMember.role})`,
-                        `status: ${statusLabel}`,
-                        coordinatorMember.activity ? `activity: ${coordinatorMember.activity}` : null,
-                        coordinatorMember.steps !== null ? `steps: ${coordinatorMember.steps}` : null,
-                        coordinatorMember.lastError ? `error: ${coordinatorMember.lastError}` : null,
-                        coordinatorMember.model ? `model: ${coordinatorMember.model}` : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    >
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(state)}`} />
-                        <span className="shrink-0 font-medium">@{coordinatorMember.name}</span>
-                        <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[9.5px] text-muted-foreground">
-                          coord
-                        </span>
-                        <span
-                          className={`truncate text-[10.5px] ${
-                            coordinatorMember.lastError ? "text-destructive" : "text-muted-foreground"
-                          }`}
-                        >
-                          {coordinatorMember.lastError ?? coordinatorMember.activity ?? statusLabel}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2 text-[10px] text-muted-foreground">
-                        {shortModel && <span>{shortModel}</span>}
-                        {stepsText && !coordinatorMember.killed && (
-                          <span className="font-mono">{stepsText} steps</span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })()}
-
-                {workerPartition.primary.length > 0 && (
-                  <div
-                    className="grid gap-1.5"
-                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))" }}
-                  >
-                    {workerPartition.primary.map((member) => (
-                      <SwarmWorkerCard
-                        key={member.name}
-                        member={member}
-                        allTickets={allTickets}
-                        postCount={postCounts.get(member.name.toLowerCase()) ?? 0}
-                        isSelected={selectedAgent === member.name}
-                        onSelect={() => handleSelectAgent(selectedAgent === member.name ? null : member.name)}
-                      />
-                    ))}
-                  </div>
-                )}
-
-                {workerPartition.archived.length > 0 && (
-                  <div className="space-y-1.5">
-                    <button
-                      type="button"
-                      aria-expanded={archiveExpanded}
-                      onClick={() => setArchiveExpanded((prev) => !prev)}
-                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                    >
-                      <span>{archiveExpanded ? "▾" : "▸"}</span>
-                      <span>Archive (+{workerPartition.archived.length})</span>
-                    </button>
-                    {archiveExpanded && (
-                      <div
-                        className="grid gap-1.5"
-                        style={{ gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))" }}
-                      >
-                        {workerPartition.archived.map((member) => (
-                          <SwarmWorkerCard
-                            key={member.name}
-                            member={member}
-                            allTickets={allTickets}
-                            postCount={postCounts.get(member.name.toLowerCase()) ?? 0}
-                            isSelected={selectedAgent === member.name}
-                            onSelect={() => handleSelectAgent(selectedAgent === member.name ? null : member.name)}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {erroredMembers.length > 0 && (
-              <div
-                role="alert"
-                className="rounded border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
-              >
-                {erroredMembers.map((member) => (
-                  <div key={member.name} className="truncate">
-                    <span className="font-medium">@{member.name}</span> · {member.lastError}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
+        {/* Unified Goal, Progress, Plan Hierarchy, Workers, and Inline Wave Timing Tree */}
+        <SwarmTreeOverview
+          tree={treeModel}
+          goalTitle={data.plan?.goalTitle ?? null}
+          goalLine={data.plan?.goalLine ?? null}
+          headline={data.headline}
+          progress={progress}
+          treeExpanded={treeExpanded}
+          onToggleTreeExpanded={() => setTreeExpanded((prev) => !prev)}
+          showBranchGoals={showBranchGoals}
+          onToggleBranchGoals={() => setShowBranchGoals((prev) => !prev)}
+          archiveExpanded={archiveExpanded}
+          onToggleArchiveExpanded={() => setArchiveExpanded((prev) => !prev)}
+          selectedBranchId={activeFilterGroup?.id ?? null}
+          selectedAgent={selectedAgent}
+          onToggleBranch={handleToggleBranch}
+          onSelectAgent={handleSelectAgent}
+          erroredMembers={erroredMembers}
+        />
 
         {/* Active View: Board or Screenshot Timeline */}
         {activeView === "timeline" && screenshots.length > 0 ? (
