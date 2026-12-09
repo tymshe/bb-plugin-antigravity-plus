@@ -59,8 +59,11 @@ const errorRowStatusController = createThreadErrorRowStatusController(ANTIGRAVIT
 
 const LIVE_POLL_MS = 1500;
 const IDLE_POLL_MS = 4000;
+const BOARD_RPC_TIMEOUT_MS = 15_000;
 const BRIEF_COLLAPSED_MAX_PX = 116;
-const MAX_SCREENSHOT_CACHE_ENTRIES = 80;
+const MAX_SCREENSHOT_CACHE_ENTRIES = 48;
+const MAX_CONCURRENT_SCREENSHOT_LOADS = 4;
+const MAX_TRACKED_THREAD_SET = 256;
 const RECENT_SWARM_AUTO_OPEN_WINDOW_MS = 2 * 60 * 1000;
 const SWARM_TAB_TARGET = {
   tab: { id: "swarm", context: { kind: "thread" as const }, availability: "fixed" as const },
@@ -69,7 +72,37 @@ const SWARM_TAB_TARGET = {
 const autoOpenedSwarms = new Set<string>();
 const manuallyOpenedSwarmThreads = new Set<string>();
 const pendingSwarmOpenThreads = new Set<string>();
+const knownOtherProviderThreads = new Set<string>();
 const swarmVisibilityListeners = new Set<() => void>();
+
+function addBoundedSetEntry(set: Set<string>, value: string, maxEntries = MAX_TRACKED_THREAD_SET): void {
+  if (set.has(value)) return;
+  if (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function isAntigravityThreadEligible(threadId: string): boolean {
+  return !knownOtherProviderThreads.has(threadId);
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 function notifySwarmVisibility(): void {
   for (const listener of swarmVisibilityListeners) listener();
@@ -88,23 +121,23 @@ function useSwarmVisibilityTick(): number {
 }
 
 function openSwarmTabForThread(threadId: string, panel: ExperimentalPanelController): void {
-  manuallyOpenedSwarmThreads.add(threadId);
+  addBoundedSetEntry(manuallyOpenedSwarmThreads, threadId);
   try {
     const opened = panel.openTab(SWARM_TAB_TARGET);
-    if (!opened) pendingSwarmOpenThreads.add(threadId);
+    if (!opened) addBoundedSetEntry(pendingSwarmOpenThreads, threadId);
   } catch {
-    pendingSwarmOpenThreads.add(threadId);
+    addBoundedSetEntry(pendingSwarmOpenThreads, threadId);
   }
   notifySwarmVisibility();
 }
 
 function toggleSwarmTabForThread(threadId: string, panel: ExperimentalPanelController): void {
-  manuallyOpenedSwarmThreads.add(threadId);
+  addBoundedSetEntry(manuallyOpenedSwarmThreads, threadId);
   try {
     const toggled = panel.toggleTab(SWARM_TAB_TARGET);
-    if (!toggled) pendingSwarmOpenThreads.add(threadId);
+    if (!toggled) addBoundedSetEntry(pendingSwarmOpenThreads, threadId);
   } catch {
-    pendingSwarmOpenThreads.add(threadId);
+    addBoundedSetEntry(pendingSwarmOpenThreads, threadId);
   }
   notifySwarmVisibility();
 }
@@ -200,7 +233,7 @@ function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
     try {
       const opened = panel.openTab(SWARM_TAB_TARGET);
       if (opened) {
-        autoOpenedSwarms.add(key);
+        addBoundedSetEntry(autoOpenedSwarms, key);
       }
     } catch {
       // Ignore surfaces without a side panel.
@@ -524,8 +557,11 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   const [error, setError] = useState<Error | null>(null);
 
   const [screenshotVersion, setScreenshotVersion] = useState(0);
+  const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
   const screenshotCacheRef = useRef(new Map<string, SwarmScreenshotData>());
   const screenshotInFlightRef = useRef(new Set<string>());
+  const screenshotQueueRef = useRef<Array<{ tid: string; screenshotId: string }>>([]);
+  const screenshotQueuedKeysRef = useRef(new Set<string>());
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -559,10 +595,17 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
             clearedFailed = true;
           }
         }
-        if (clearedFailed) setScreenshotVersion((value) => value + 1);
+        if (clearedFailed) {
+          setScreenshotVersion((value) => value + 1);
+          setManualRefreshEpoch((value) => value + 1);
+        }
       }
       try {
-        const snap = await rpc.call("getSwarmBoard", { threadId: tid });
+        const snap = await withTimeout(
+          rpc.call("getSwarmBoard", { threadId: tid }),
+          BOARD_RPC_TIMEOUT_MS,
+          "Swarm board request timed out",
+        );
         if (threadRef.current !== tid || reqSeqRef.current !== seq) return;
         isLiveRef.current = isSwarmLive(snap);
         const nextSig = swarmSnapshotSignature(snap);
@@ -587,37 +630,75 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     [rpc],
   );
 
-  const loadScreenshot = useCallback(
-    async (tid: string, screenshotId: string) => {
-      const cacheKey = `${tid}:${screenshotId}`;
-      if (screenshotCacheRef.current.has(cacheKey) || screenshotInFlightRef.current.has(cacheKey)) {
-        return;
+  const pumpScreenshotQueue = useCallback(() => {
+    while (
+      screenshotInFlightRef.current.size < MAX_CONCURRENT_SCREENSHOT_LOADS &&
+      screenshotQueueRef.current.length > 0
+    ) {
+      const next = screenshotQueueRef.current.shift()!;
+      const cacheKey = `${next.tid}:${next.screenshotId}`;
+      screenshotQueuedKeysRef.current.delete(cacheKey);
+      if (
+        screenshotCacheRef.current.has(cacheKey) ||
+        screenshotInFlightRef.current.has(cacheKey) ||
+        threadRef.current !== next.tid
+      ) {
+        continue;
       }
       screenshotInFlightRef.current.add(cacheKey);
       if (mountedRef.current) setScreenshotVersion((value) => value + 1);
-      try {
-        const result = await rpc.call("getSwarmScreenshot", { threadId: tid, screenshotId });
-        if (screenshotCacheRef.current.size >= MAX_SCREENSHOT_CACHE_ENTRIES) {
-          const oldestKey = screenshotCacheRef.current.keys().next().value;
-          if (oldestKey !== undefined) screenshotCacheRef.current.delete(oldestKey);
-        }
-        screenshotCacheRef.current.set(cacheKey, result);
-      } catch (err) {
-        screenshotCacheRef.current.set(cacheKey, {
-          found: false,
-          dataUrl: null,
-          error: err instanceof Error ? err.message : "Failed to load screenshot",
+      void withTimeout(
+        rpc.call("getSwarmScreenshot", { threadId: next.tid, screenshotId: next.screenshotId }),
+        BOARD_RPC_TIMEOUT_MS,
+        "Screenshot request timed out",
+      )
+        .then((result) => {
+          if (screenshotCacheRef.current.size >= MAX_SCREENSHOT_CACHE_ENTRIES) {
+            const oldestKey = screenshotCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) screenshotCacheRef.current.delete(oldestKey);
+          }
+          screenshotCacheRef.current.set(cacheKey, result);
+        })
+        .catch((err: unknown) => {
+          screenshotCacheRef.current.set(cacheKey, {
+            found: false,
+            dataUrl: null,
+            error: err instanceof Error ? err.message : "Failed to load screenshot",
+          });
+        })
+        .finally(() => {
+          screenshotInFlightRef.current.delete(cacheKey);
+          if (mountedRef.current) setScreenshotVersion((value) => value + 1);
+          pumpScreenshotQueue();
         });
-      } finally {
-        screenshotInFlightRef.current.delete(cacheKey);
-        if (mountedRef.current) setScreenshotVersion((value) => value + 1);
+    }
+  }, [rpc]);
+
+  const loadScreenshot = useCallback(
+    (tid: string, screenshotId: string, priority = false) => {
+      const cacheKey = `${tid}:${screenshotId}`;
+      if (
+        screenshotCacheRef.current.has(cacheKey) ||
+        screenshotInFlightRef.current.has(cacheKey) ||
+        screenshotQueuedKeysRef.current.has(cacheKey)
+      ) {
+        return;
       }
+      screenshotQueuedKeysRef.current.add(cacheKey);
+      if (priority) {
+        screenshotQueueRef.current.unshift({ tid, screenshotId });
+      } else {
+        screenshotQueueRef.current.push({ tid, screenshotId });
+      }
+      pumpScreenshotQueue();
     },
-    [rpc],
+    [pumpScreenshotQueue],
   );
 
   useEffect(() => {
     reqSeqRef.current += 1;
+    screenshotQueueRef.current = [];
+    screenshotQueuedKeysRef.current.clear();
     setSelectedAgent(null);
     setTicketFilter("all");
     setActiveView("board");
@@ -683,14 +764,14 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   useEffect(() => {
     if (!isVisible || activeView !== "timeline" || screenshots.length === 0) return;
     for (const shot of screenshots) {
-      void loadScreenshot(threadId, shot.id);
+      loadScreenshot(threadId, shot.id);
     }
-  }, [activeView, isVisible, loadScreenshot, screenshots, screenshotVersion, threadId]);
+  }, [activeView, isVisible, loadScreenshot, manualRefreshEpoch, screenshots, threadId]);
 
   useEffect(() => {
     if (lightboxIndex === null) return;
     const shot = screenshots[lightboxIndex];
-    if (shot) void loadScreenshot(threadId, shot.id);
+    if (shot) loadScreenshot(threadId, shot.id, true);
   }, [lightboxIndex, loadScreenshot, screenshots, threadId]);
 
   const membersByName = useMemo(
@@ -846,6 +927,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
             <div className="inline-flex rounded border border-border bg-card p-0.5 text-[11px]">
               <button
                 type="button"
+                aria-pressed={activeView === "board"}
                 onClick={() => setActiveView("board")}
                 className={`rounded px-2 py-0.5 transition-colors ${
                   activeView === "board"
@@ -857,6 +939,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               </button>
               <button
                 type="button"
+                aria-pressed={activeView === "timeline"}
                 onClick={() => setActiveView("timeline")}
                 className={`rounded px-2 py-0.5 transition-colors ${
                   activeView === "timeline"
@@ -1004,6 +1087,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   <button
                     key={member.name}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => setSelectedAgent(isSelected ? null : member.name)}
                     className={`flex max-w-full flex-col gap-0.5 rounded-md border px-2 py-1 text-left text-[11px] transition-colors ${
                       isSelected
@@ -1046,7 +1130,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                       )}
                       {typeof member.steps === "number" && member.steps > 0 && !member.killed && (
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          {member.steps}s
+                          {member.steps} {member.steps === 1 ? "step" : "steps"}
                         </span>
                       )}
                     </div>
@@ -1116,6 +1200,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                     <button
                       key={filterKey}
                       type="button"
+                      aria-pressed={ticketFilter === filterKey}
                       onClick={() => setTicketFilter(filterKey)}
                       className={`rounded px-1.5 py-0.5 transition-colors ${
                         ticketFilter === filterKey
@@ -1145,13 +1230,13 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               </div>
             ) : (
               <div className="space-y-2">
-                {visibleTickets.map(({ ticket, status }) => {
+                {visibleTickets.map(({ ticket, status }, idx) => {
                   const leadMsg = ticket.task ?? ticket.replies[0] ?? null;
                   const dateKey = leadMsg ? extractMessageDateKey(leadMsg.time) : null;
                   const showDivider = dateKey !== null && dateKey !== lastDateKey;
                   if (dateKey !== null) lastDateKey = dateKey;
                   return (
-                    <div key={ticket.id} className="space-y-2">
+                    <div key={`${ticket.id}-${idx}`} className="space-y-2">
                       {showDivider && (
                         <div className="flex items-center gap-2 py-0.5 text-[10px] text-muted-foreground">
                           <span className="h-px flex-1 bg-border/70" />
@@ -1182,9 +1267,11 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
           imageSrc={lightboxLoaded?.found ? lightboxLoaded.dataUrl : null}
           imageAlt={lightboxShot.caption ?? `${lightboxShot.fileName} by ${lightboxShot.agent}`}
           title={
-            lightboxShot.caption
-              ? `@${lightboxShot.agent} · ${lightboxShot.caption}`
-              : `@${lightboxShot.agent} · ${lightboxShot.fileName}`
+            lightboxLoaded && !lightboxLoaded.found
+              ? `@${lightboxShot.agent} · Unavailable (${lightboxLoaded.error ?? "Screenshot unavailable"})`
+              : lightboxShot.caption
+                ? `@${lightboxShot.agent} · ${lightboxShot.caption}`
+                : `@${lightboxShot.agent} · ${lightboxShot.fileName}`
           }
           hasMultipleImages={screenshots.length > 1}
           previousDisabled={lightboxIndex === null || lightboxIndex <= 0}
@@ -1570,6 +1657,12 @@ function AntigravityErrorStatusOverlay() {
   useEffect(() => {
     if (sidebar.status !== "ready") return;
     errorRowStatusController.syncThreads(sidebar.threads);
+    knownOtherProviderThreads.clear();
+    for (const thread of sidebar.threads) {
+      if (thread.providerId !== ANTIGRAVITY_PROVIDER_ID) {
+        addBoundedSetEntry(knownOtherProviderThreads, thread.id, 512);
+      }
+    }
   }, [sidebar.status, sidebar.threads]);
 
   useEffect(() => () => errorRowStatusController.clear(), []);
@@ -1636,11 +1729,13 @@ export default definePluginApp((app) => {
     plusMenu: [
       {
         id: "open-swarm-board",
-        label: "Open Swarm Board",
+        label: "Antigravity: Open Swarm Board",
         icon: "Users",
         description: "Inspect the live Antigravity /swarm roster, ticketized board, and screenshots",
+        disabled: (composer) =>
+          composer.scope.kind !== "thread" || !isAntigravityThreadEligible(composer.scope.threadId),
         run: ({ composer, panel }) => {
-          if (composer.scope.kind === "thread") {
+          if (composer.scope.kind === "thread" && isAntigravityThreadEligible(composer.scope.threadId)) {
             openSwarmTabForThread(composer.scope.threadId, panel);
           }
         },
@@ -1651,9 +1746,9 @@ export default definePluginApp((app) => {
   app.commands?.register({
     id: "toggle-swarm-board",
     title: "Antigravity: Toggle Swarm Board",
-    isAvailable: ({ threadId }) => threadId !== null,
+    isAvailable: ({ threadId }) => threadId !== null && isAntigravityThreadEligible(threadId),
     run: ({ threadId, panel }) => {
-      if (threadId) toggleSwarmTabForThread(threadId, panel);
+      if (threadId && isAntigravityThreadEligible(threadId)) toggleSwarmTabForThread(threadId, panel);
     },
   });
 });

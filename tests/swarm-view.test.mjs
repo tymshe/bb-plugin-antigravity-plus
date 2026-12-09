@@ -59,12 +59,14 @@ test("resolveSwarmMemberState distinguishes working, thinking, waiting, error, a
   assert.equal(formatMemberStatusLabel(member({ lastError: "boom" })), "error");
 });
 
-test("classifyMessageTag detects brief, done, stall, and blocked badges", () => {
+test("classifyMessageTag detects anchored brief, done, stall, and blocked badges without false positives", () => {
   assert.equal(classifyMessageTag(msg(1, "coordinator", "@worker-1 build it", { kind: "brief" })), "brief");
   assert.equal(classifyMessageTag(msg(2, "worker-1", "@coordinator **[done]** built it")), "done");
   assert.equal(classifyMessageTag(msg(3, "monitor", "@coordinator [stall] no progress for 5m")), "stall");
   assert.equal(classifyMessageTag(msg(4, "worker-1", "@coordinator blocked on missing fixture")), "blocked");
   assert.equal(classifyMessageTag(msg(5, "worker-1", "@coordinator starting now")), null);
+  assert.equal(classifyMessageTag(msg(6, "coordinator", "@worker-1 audit foo.ts and post [done] when finished")), null);
+  assert.equal(classifyMessageTag(msg(7, "worker-1", "@coordinator not [done] yet")), null);
 });
 
 test("buildBoardTickets groups single-target briefs and replies while keeping broadcasts standalone", () => {
@@ -76,7 +78,7 @@ test("buildBoardTickets groups single-target briefs and replies while keeping br
   const membersByName = new Map(members.map((m) => [m.name, m]));
 
   const messages = [
-    msg(1, "coordinator", "@all Kickoff: verify layout across themes"),
+    msg(1, "coordinator", "@all @worker-a Kickoff: verify layout across themes"),
     msg(2, "coordinator", "@worker-a Fix timeline card padding", { kind: "brief" }),
     msg(3, "coordinator", "@worker-b Check dark mode screenshots", { kind: "brief" }),
     msg(4, "worker-a", "@coordinator Progress update: checking CSS"),
@@ -134,7 +136,59 @@ test("buildBoardTickets supports peer-to-peer single-target requests without cap
   assert.deepEqual(tickets[0].replies.map((r) => r.seq), [2]);
 });
 
-test("swarmSnapshotSignature stays stable for identical snapshots and changes on meaningful updates", () => {
+test("buildBoardTickets prevents peer FYI hijacks, attaches coordinator acks, anchors [done], and keeps @all briefs ticketized", () => {
+  const members = [
+    member({ name: "coordinator", role: "coordinator" }),
+    member({ name: "alice", turnEnded: true }),
+    member({ name: "bob", turnEnded: true }),
+  ];
+  const membersByName = new Map(members.map((m) => [m.name, m]));
+
+  // Peer FYI must not hijack bob's active brief; coordinator closing ack must not open a phantom ticket.
+  const flow1 = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@bob Audit auth-reload.ts and post [done] when finished", { kind: "brief" }),
+      msg(2, "bob", "@coordinator starting now"),
+      msg(3, "alice", "FYI @bob check line 40 too"),
+      msg(4, "bob", "@coordinator not [done] yet, running tests"),
+      msg(5, "bob", "@coordinator [done] Audit complete"),
+      msg(6, "coordinator", "@bob thanks, nothing further"),
+    ],
+    members,
+  );
+  assert.equal(flow1.length, 2);
+  assert.equal(flow1[0].task?.seq, 1);
+  assert.equal(flow1[0].targetAgent, "bob");
+  assert.deepEqual(flow1[0].replies.map((r) => r.seq), [2, 4, 5, 6]);
+  assert.equal(classifyBoardTicketStatus(flow1[0], membersByName), "done");
+  assert.equal(flow1[1].task, null);
+  assert.equal(flow1[1].replies[0].seq, 3);
+  assert.deepEqual(computeSwarmProgress(flow1, membersByName), { done: 1, total: 1, percent: 100 });
+
+  // Non-brief coordinator assignment mentioning [done] still opens a ticket, and "not [done] yet" stays active.
+  const flow2 = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@bob check foo.ts and post [done] when finished"),
+      msg(2, "bob", "@coordinator not [done] yet"),
+    ],
+    members,
+  );
+  assert.equal(flow2.length, 1);
+  assert.equal(flow2[0].task?.seq, 1);
+  assert.equal(classifyBoardTicketStatus(flow2[0], membersByName), "active");
+  assert.deepEqual(computeSwarmProgress(flow2, membersByName), { done: 0, total: 1, percent: 0 });
+
+  // Explicit brief mentioning @all plus a single worker still opens a ticket for that worker.
+  const flow3 = buildBoardTickets(
+    [msg(1, "coordinator", "@all shared context — @bob take task 1", { kind: "brief" })],
+    members,
+  );
+  assert.equal(flow3.length, 1);
+  assert.equal(flow3[0].task?.seq, 1);
+  assert.equal(flow3[0].targetAgent, "bob");
+});
+
+test("swarmSnapshotSignature stays stable for identical snapshots and changes on every rendered field", () => {
   const base = {
     exists: true,
     providerThreadId: "1665e07b-1a7f-4ab3-a2df-52beefe0097f",
@@ -142,24 +196,40 @@ test("swarmSnapshotSignature stays stable for identical snapshots and changes on
     swarmId: "1665e07b-1a7f-4ab3-a2df-52beefe0097f",
     createdAt: "2026-12-09T10:00:00Z",
     headline: "Polishing cards",
-    plan: null,
-    workstreams: [],
+    plan: { goalTitle: "Goal", goalLine: null, tasks: { "worker-1": "initial" }, threads: [] },
+    workstreams: [{ id: "ws1", title: "UI", owners: ["worker-1"], state: "active", note: null }],
     members: [member({ activity: "Edit app.tsx", steps: 3, turnEnded: false })],
-    messages: [msg(1, "coordinator", "@worker-1 start", { kind: "brief" })],
+    messages: [msg(1, "coordinator", "@worker-1 start", { kind: "brief", timeMs: 1_000 })],
     screenshots: [],
     totalMessages: 1,
     truncated: false,
   };
   assert.equal(swarmSnapshotSignature(base), swarmSnapshotSignature(structuredClone(base)));
-  assert.equal(isSwarmLive(base), true);
+  assert.equal(isSwarmLive(base, 60_000), true);
 
-  const updated = structuredClone(base);
-  updated.members[0].steps = 4;
-  assert.notEqual(swarmSnapshotSignature(base), swarmSnapshotSignature(updated));
+  for (const mutate of [
+    (s) => { s.members[0].steps = 4; },
+    (s) => { s.members[0].model = "claude-sonnet-5-5"; },
+    (s) => { s.workstreams[0].owners = ["worker-1", "worker-2"]; },
+    (s) => { s.plan.tasks["worker-1"] = "updated"; },
+    (s) => { s.truncated = true; },
+  ]) {
+    const mutated = structuredClone(base);
+    mutate(mutated);
+    assert.notEqual(swarmSnapshotSignature(base), swarmSnapshotSignature(mutated));
+  }
+
+  // Waiting workers with an older message drop to idle cadence (4s poll).
+  const idleWaiting = structuredClone(base);
+  idleWaiting.members[0].turnEnded = true;
+  idleWaiting.members[0].activity = null;
+  assert.equal(isSwarmLive(idleWaiting, 60_000), false);
+  // Immediately after a fresh post (within 30s) stays live briefly before dropping to idle.
+  assert.equal(isSwarmLive(idleWaiting, 15_000), true);
 
   const finished = structuredClone(base);
   finished.members[0].killed = true;
-  assert.equal(isSwarmLive(finished), false);
+  assert.equal(isSwarmLive(finished, 15_000), false);
 });
 
 test("date divider and short time helpers format Today, Yesterday, and older dates deterministically", () => {

@@ -28,9 +28,9 @@ import {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/;
-const SCREENSHOT_LINE_RE = /^Screenshot:\s*(.+?)(?:\s*\|\s*(.*))?$/i;
 const WAKE_NOTICE_ABORT_RE = /stopped due to (?:server restart|user force cancellation)/i;
 const WAKE_SYSTEM_MSG_RE = /\[swarm\]|\[board\]|\[bb message|\[bb system\]|Child thread updates|<USER_REQUEST>/i;
+const UNC_OR_DEVICE_PATH_RE = /^(?:\\\\|\/\/)/;
 
 const MAX_MESSAGES = 200;
 const MAX_SCREENSHOTS = 40;
@@ -41,6 +41,7 @@ const MAX_VIEW_JSON_BYTES = 64 * 1024;
 const MAX_TRANSCRIPT_TAIL_BYTES = 128 * 1024;
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_CACHE = 256;
+const MAX_STEP_INDEX = 10_000_000;
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".png": "image/png",
@@ -117,21 +118,48 @@ function readExactBytes(fd: number, size: number, position: number): Buffer {
   return offset === size ? buf : buf.subarray(0, offset);
 }
 
-/** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
-function readBoundedJsonText(path: string, maxBytes: number): string | null {
-  if (!existsSync(path)) return null;
+/**
+ * Opens a regular file read-only without blocking on POSIX FIFOs/named pipes.
+ * Closes the descriptor immediately and returns null for directories, sockets, or pipes.
+ */
+function openRegularFileReadOnly(
+  path: string,
+  options?: { noFollow?: boolean },
+): { fd: number; size: number; mtimeMs: number; ctimeMs: number } | null {
+  let flags = constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    if (typeof constants.O_NONBLOCK === "number") flags |= constants.O_NONBLOCK;
+    if (options?.noFollow && typeof constants.O_NOFOLLOW === "number") flags |= constants.O_NOFOLLOW;
+  }
   let fd: number | null = null;
   try {
-    fd = openSync(path, "r");
+    fd = openSync(path, flags);
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
-    return readExactBytes(fd, st.size, 0).toString("utf8");
+    if (!st.isFile()) {
+      closeSync(fd);
+      return null;
+    }
+    return { fd, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
   } catch {
-    return null;
-  } finally {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
+    return null;
+  }
+}
+
+/** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
+function readBoundedJsonText(path: string, maxBytes: number): string | null {
+  if (!existsSync(path)) return null;
+  const opened = openRegularFileReadOnly(path);
+  if (!opened) return null;
+  try {
+    if (opened.size === 0 || opened.size > maxBytes) return null;
+    return readExactBytes(opened.fd, opened.size, 0).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
 }
 
@@ -141,30 +169,36 @@ function readBoundedTailLines(
   maxBytes: number,
 ): { text: string; tailTruncated: boolean; size: number; mtimeMs: number; ctimeMs: number } | null {
   if (!existsSync(path)) return null;
-  let fd: number | null = null;
+  const opened = openRegularFileReadOnly(path);
+  if (!opened) return null;
   try {
-    fd = openSync(path, "r");
-    const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    if (st.size === 0) {
-      return { text: "", tailTruncated: false, size: 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+    if (opened.size === 0) {
+      return { text: "", tailTruncated: false, size: 0, mtimeMs: opened.mtimeMs, ctimeMs: opened.ctimeMs };
     }
-    const start = Math.max(0, st.size - maxBytes);
-    const toRead = st.size - start;
-    let text = readExactBytes(fd, toRead, start).toString("utf8");
+    const start = Math.max(0, opened.size - maxBytes);
+    const toRead = opened.size - start;
+    let text = readExactBytes(opened.fd, toRead, start).toString("utf8");
     const tailTruncated = start > 0;
     if (tailTruncated) {
       const firstNewline = text.indexOf("\n");
       text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
     }
-    return { text, tailTruncated, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+    return { text, tailTruncated, size: opened.size, mtimeMs: opened.mtimeMs, ctimeMs: opened.ctimeMs };
   } catch {
     return null;
   } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
+}
+
+function safeNonNegInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return value;
+}
+
+function safeInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return value;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -201,10 +235,11 @@ export function parseTimestampMs(raw: string | null): number | null {
       Number(localMatch[6]),
     );
     const ms = dt.getTime();
-    return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : null;
+    return Number.isSafeInteger(ms) && ms >= 0 ? ms : null;
   }
   const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
+  const floored = Math.floor(parsed);
+  return Number.isSafeInteger(floored) && floored >= 0 ? floored : null;
 }
 
 function cleanActivityLine(value: string, maxLen = 88): string {
@@ -323,8 +358,10 @@ function readMemberLiveInfo(appDataDir: string, conversationId: string | null): 
 
     if (!checkedLast) {
       checkedLast = true;
-      if (typeof step.step_index === "number" && Number.isFinite(step.step_index) && step.step_index >= 0) {
-        steps = Math.max(lines.length, Math.floor(step.step_index) + 1 + (lines.length - 1 - i));
+      const stepIdx = safeNonNegInt(step.step_index);
+      if (stepIdx !== null) {
+        const clamped = Math.min(stepIdx, MAX_STEP_INDEX);
+        steps = Math.max(lines.length, clamped + 1 + (lines.length - 1 - i));
       }
       if (step.type === "ERROR_MESSAGE" || step.status === "ERROR") {
         const rawErr = nonEmptyString(step.error) ?? nonEmptyString(step.content) ?? "Step error";
@@ -396,6 +433,11 @@ function readMemberLiveInfo(appDataDir: string, conversationId: string | null): 
     }
   }
 
+  if (resolvedTurnEnded === true) {
+    activity = null;
+    activityKind = null;
+  }
+
   const info: MemberLiveInfo = {
     activity,
     activityKind,
@@ -428,8 +470,7 @@ function parseMembers(raw: Record<string, unknown> | null): { title: string | nu
     const model = nonEmptyString(entry.applied_model) ?? nonEmptyString(entry.model) ?? nonEmptyString(entry.desired_model);
     const workspaceMode = nonEmptyString(entry.workspace_mode);
     const killed = entry.killed === true;
-    const lastReadSeq =
-      typeof entry.last_read_seq === "number" && Number.isInteger(entry.last_read_seq) ? entry.last_read_seq : null;
+    const lastReadSeq = safeInt(entry.last_read_seq);
     const conversationId = nonEmptyString(entry.conversation_id);
 
     entries.push({
@@ -528,9 +569,17 @@ function parseViewJson(
 
 function normalizeScreenshotPath(raw: string): string {
   const unwrapped = raw.trim().replace(/^`+|`+$/g, "").trim();
+  if (!unwrapped || unwrapped.includes("\0") || UNC_OR_DEVICE_PATH_RE.test(unwrapped)) {
+    return "";
+  }
   if (/^file:\/\//i.test(unwrapped)) {
     try {
-      return fileURLToPath(unwrapped);
+      const url = new URL(unwrapped);
+      if (url.protocol !== "file:") return "";
+      if (url.hostname && url.hostname.toLowerCase() !== "localhost") return "";
+      const filePath = fileURLToPath(url);
+      if (!filePath || filePath.includes("\0") || UNC_OR_DEVICE_PATH_RE.test(filePath)) return "";
+      return filePath;
     } catch {
       return "";
     }
@@ -538,23 +587,34 @@ function normalizeScreenshotPath(raw: string): string {
   return unwrapped;
 }
 
+/** Linear-time parser for `Screenshot: <path> | <optional caption>` lines without backtracking. */
+function parseScreenshotLine(rawLine: string): { rawPath: string; caption: string | null } | null {
+  const trimmed = rawLine.trim();
+  if (trimmed.length < 12 || !/^screenshot:/i.test(trimmed)) return null;
+  const rest = trimmed.slice("Screenshot:".length);
+  const pipeIdx = rest.indexOf("|");
+  const rawPart = pipeIdx >= 0 ? rest.slice(0, pipeIdx) : rest;
+  const captionPart = pipeIdx >= 0 ? rest.slice(pipeIdx + 1) : "";
+  const rawPath = normalizeScreenshotPath(rawPart);
+  if (!rawPath) return null;
+  return { rawPath, caption: nonEmptyString(captionPart) };
+}
+
 function extractBoardScreenshots(messages: readonly SwarmMessage[]): ExtractedScreenshot[] {
   const extracted: ExtractedScreenshot[] = [];
   for (const msg of messages) {
     const lines = msg.text.split(/\r?\n/);
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
-      const match = SCREENSHOT_LINE_RE.exec(lines[lineIdx]!.trim());
-      if (!match) continue;
-      const rawPath = normalizeScreenshotPath(match[1] ?? "");
-      if (!rawPath) continue;
-      const fileName = basename(rawPath) || "screenshot";
+      const parsedLine = parseScreenshotLine(lines[lineIdx]!);
+      if (!parsedLine) continue;
+      const fileName = basename(parsedLine.rawPath) || "screenshot";
       extracted.push({
-        rawPath,
+        rawPath: parsedLine.rawPath,
         publicItem: {
           id: `${msg.seq}:${lineIdx}`,
           seq: msg.seq,
           agent: msg.agent,
-          caption: nonEmptyString(match[2]),
+          caption: parsedLine.caption,
           fileName,
           time: msg.time,
         },
@@ -589,7 +649,7 @@ function parseBoardMessages(
       continue;
     }
     fallbackSeq += 1;
-    const seq = typeof obj.seq === "number" && Number.isInteger(obj.seq) && obj.seq >= 0 ? obj.seq : fallbackSeq;
+    const seq = safeNonNegInt(obj.seq) ?? fallbackSeq;
     const agent = nonEmptyString(obj.agent) ?? "unknown";
     const rawText = typeof obj.text === "string" ? obj.text : "";
     const text =
@@ -700,6 +760,13 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
   };
 }
 
+function isPathStrictlyInside(target: string, roots: readonly string[]): boolean {
+  return roots.some((root) => {
+    const rel = relative(root, target);
+    return rel.length > 0 && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
+  });
+}
+
 export function readSwarmScreenshot(
   providerThreadId: string,
   screenshotId: string,
@@ -724,7 +791,7 @@ export function readSwarmScreenshot(
     return { found: false, dataUrl: null, error: "Screenshot not found on swarm board" };
   }
 
-  if (!isAbsolute(matched.rawPath)) {
+  if (UNC_OR_DEVICE_PATH_RE.test(matched.rawPath) || !isAbsolute(matched.rawPath)) {
     return { found: false, dataUrl: null, error: "Screenshot path must be absolute" };
   }
 
@@ -738,32 +805,40 @@ export function readSwarmScreenshot(
     }
   }
 
-  const allowedRoots: string[] = [];
+  const allowedRawRoots: string[] = [];
+  const allowedRealRoots: string[] = [];
   for (const convId of allowedIds) {
-    const candidateRoot = join(appDataDir, "brain", convId);
+    const candidateRoot = resolve(appDataDir, "brain", convId);
+    allowedRawRoots.push(candidateRoot);
     if (!existsSync(candidateRoot)) continue;
     try {
-      allowedRoots.push(realpathSync(candidateRoot));
+      allowedRealRoots.push(realpathSync(candidateRoot));
     } catch {
       // Ignore unreadable member directories.
     }
   }
-  if (allowedRoots.length === 0) {
+  if (allowedRealRoots.length === 0) {
     return { found: false, dataUrl: null, error: "Swarm conversation directory unavailable" };
+  }
+
+  // Lexical pre-containment runs before any filesystem probe so outside/UNC paths never touch disk or SMB.
+  const lexicalTarget = resolve(matched.rawPath);
+  if (!isPathStrictlyInside(lexicalTarget, allowedRawRoots) && !isPathStrictlyInside(lexicalTarget, allowedRealRoots)) {
+    return {
+      found: false,
+      dataUrl: null,
+      error: "Screenshot path is outside this swarm's conversation directories",
+    };
   }
 
   let resolvedTarget: string;
   try {
-    resolvedTarget = realpathSync(resolve(matched.rawPath));
+    resolvedTarget = realpathSync(lexicalTarget);
   } catch {
     return { found: false, dataUrl: null, error: "Screenshot file not found" };
   }
 
-  const isInsideSwarm = allowedRoots.some((root) => {
-    const rel = relative(root, resolvedTarget);
-    return rel.length > 0 && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
-  });
-  if (!isInsideSwarm) {
+  if (!isPathStrictlyInside(resolvedTarget, allowedRealRoots)) {
     return {
       found: false,
       dataUrl: null,
@@ -777,23 +852,16 @@ export function readSwarmScreenshot(
     return { found: false, dataUrl: null, error: "Unsupported image extension" };
   }
 
-  const openFlags =
-    process.platform === "win32" || typeof constants.O_NOFOLLOW !== "number"
-      ? constants.O_RDONLY
-      : constants.O_RDONLY | constants.O_NOFOLLOW;
-
-  let fd: number | null = null;
+  const opened = openRegularFileReadOnly(resolvedTarget, { noFollow: true });
+  if (!opened) {
+    return { found: false, dataUrl: null, error: "Screenshot target is not a regular file" };
+  }
   try {
-    fd = openSync(resolvedTarget, openFlags);
-    const st = fstatSync(fd);
-    if (!st.isFile()) {
-      return { found: false, dataUrl: null, error: "Screenshot target is not a regular file" };
-    }
-    if (st.size === 0 || st.size > MAX_SCREENSHOT_BYTES) {
+    if (opened.size === 0 || opened.size > MAX_SCREENSHOT_BYTES) {
       return { found: false, dataUrl: null, error: "Screenshot exceeds size limit" };
     }
-    const buf = readExactBytes(fd, st.size, 0);
-    if (buf.byteLength !== st.size || !matchesImageMagic(buf, mimeType)) {
+    const buf = readExactBytes(opened.fd, opened.size, 0);
+    if (buf.byteLength !== opened.size || !matchesImageMagic(buf, mimeType)) {
       return { found: false, dataUrl: null, error: "File does not match expected image format" };
     }
     return {
@@ -804,8 +872,6 @@ export function readSwarmScreenshot(
   } catch {
     return { found: false, dataUrl: null, error: "Failed to read screenshot" };
   } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
 }

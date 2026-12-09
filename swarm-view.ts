@@ -19,9 +19,24 @@ export interface SwarmBoardTicket {
 }
 
 const BROADCAST_MENTION_RE = /(?<![\p{L}\p{N}_@-])@(?:all|everyone|team|swarm)(?![\p{L}\p{N}_-])/iu;
-const DONE_STATUS_RE = /(?:\*\*|\*|`|_)*\[done\](?:\*\*|\*|`|_)*/i;
-const STALL_STATUS_RE = /(?:\*\*|\*|`|_)*\[stall\](?:\*\*|\*|`|_)*/i;
-const OBSERVER_NAME_RE = /^(?:narrator|monitor)(?:-\d+)?$/i;
+const LEADING_MENTIONS_RE = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]*[,:]?\s+)*/;
+const LEADING_SINGLE_MENTION_RE = /^@([A-Za-z0-9][A-Za-z0-9._-]*)(?![A-Za-z0-9._-])/;
+const DONE_STATUS_RE = /^(?:\*\*|\*|`|_)*\[done\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
+const STALL_STATUS_RE = /^(?:\*\*|\*|`|_)*\[stall\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
+const BLOCKED_STATUS_RE = /^(?:\*\*|\*|`|_)*\[blocked\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
+const SHORT_ACK_RE =
+  /^(?:thanks|thank you|ty|got it|noted|ack|acknowledged|lgtm|looks good|sounds good|great|awesome|perfect|cool|ok|okay|all set|nothing further|clean|nice)(?=$|[\s,!.:;-])/i;
+const RECENT_LIVE_POST_WINDOW_MS = 30_000;
+
+function stripLeadingMentions(text: string): string {
+  return text.trimStart().replace(LEADING_MENTIONS_RE, "").trimStart();
+}
+
+function isShortAckMessage(text: string): boolean {
+  const body = stripLeadingMentions(text);
+  if (!body || body.length > 80 || body.includes("?")) return false;
+  return SHORT_ACK_RE.test(body);
+}
 
 export function resolveSwarmMemberState(member: SwarmMember): SwarmMemberState {
   const phase = member.phase.toLowerCase();
@@ -52,41 +67,39 @@ export function formatMemberStatusLabel(member: SwarmMember): string {
 }
 
 export function isDoneStatusMessage(message: SwarmMessage): boolean {
-  return DONE_STATUS_RE.test(message.text);
+  return DONE_STATUS_RE.test(stripLeadingMentions(message.text));
 }
 
 export function isStallStatusMessage(message: SwarmMessage): boolean {
-  return STALL_STATUS_RE.test(message.text);
+  return STALL_STATUS_RE.test(stripLeadingMentions(message.text));
 }
 
 export function classifyMessageTag(message: SwarmMessage): SwarmMessageTagKind | null {
   if (message.kind === "brief") return "brief";
   if (isDoneStatusMessage(message)) return "done";
   if (isStallStatusMessage(message)) return "stall";
-  if (/\bblocked\b/i.test(message.text)) return "blocked";
+  const body = stripLeadingMentions(message.text);
+  if (BLOCKED_STATUS_RE.test(body) || /\bblocked\b/i.test(body)) return "blocked";
   return null;
 }
 
-function isObserverOrCoordinator(member: SwarmMember): boolean {
-  if (member.role === "coordinator" || member.name.toLowerCase() === "coordinator") return true;
-  if (member.role === "monitor" || member.role === "narrator") return true;
-  return OBSERVER_NAME_RE.test(member.name);
-}
-
-export function isSwarmLive(snapshot: SwarmBoardSnapshot | null): boolean {
+export function isSwarmLive(snapshot: SwarmBoardSnapshot | null, nowMs = Date.now()): boolean {
   if (!snapshot?.exists) return false;
-  let hasAnyWorker = false;
-  let hasLiveWorker = false;
-  let hasWorkingMember = false;
+  let hasNonStoppedMember = false;
   for (const member of snapshot.members) {
-    const isTaskWorker = !isObserverOrCoordinator(member);
-    if (isTaskWorker) hasAnyWorker = true;
     const state = resolveSwarmMemberState(member);
     if (state === "stopped") continue;
-    if (isTaskWorker) hasLiveWorker = true;
-    if (state === "working" || state === "thinking") hasWorkingMember = true;
+    hasNonStoppedMember = true;
+    if (state === "working" || state === "thinking") return true;
   }
-  return hasLiveWorker || hasWorkingMember || (!hasAnyWorker && snapshot.members.some((m) => !m.killed));
+  if (!hasNonStoppedMember) return false;
+  // Stay on the fast poll briefly right after a fresh board post before dropping to idle cadence.
+  const latestMsg = snapshot.messages[snapshot.messages.length - 1];
+  if (latestMsg?.timeMs !== null && latestMsg?.timeMs !== undefined) {
+    const ageMs = nowMs - latestMsg.timeMs;
+    if (ageMs >= -5_000 && ageMs <= RECENT_LIVE_POST_WINDOW_MS) return true;
+  }
+  return false;
 }
 
 export function buildBoardTickets(
@@ -114,8 +127,8 @@ export function buildBoardTickets(
   }
   const coordNameList = [...coordNames].map((lower) => knownByLower.get(lower) ?? lower);
 
-  const extractWorkerTargets = (text: string, author: string): string[] => {
-    if (BROADCAST_MENTION_RE.test(text)) return [];
+  const extractWorkerTargets = (text: string, author: string, allowWithBroadcast: boolean): string[] => {
+    if (!allowWithBroadcast && BROADCAST_MENTION_RE.test(text)) return [];
     const found: string[] = [];
     const seen = new Set<string>();
     const authorLower = author.toLowerCase();
@@ -130,6 +143,14 @@ export function buildBoardTickets(
     return found;
   };
 
+  const extractLeadingMentionLower = (text: string): string | null => {
+    const match = LEADING_SINGLE_MENTION_RE.exec(text.trimStart());
+    return match?.[1]?.toLowerCase() ?? null;
+  };
+
+  const ticketHasDoneReply = (ticket: SwarmBoardTicket): boolean =>
+    ticket.replies.some((reply) => isDoneStatusMessage(reply));
+
   const sorted = [...messages].sort((a, b) => a.seq - b.seq);
   const tickets: SwarmBoardTicket[] = [];
   const openByTarget = new Map<string, SwarmBoardTicket>();
@@ -138,12 +159,13 @@ export function buildBoardTickets(
     const authorLower = msg.agent.toLowerCase();
     const isCoord = coordNames.has(authorLower);
     const isDoneOrStall = isDoneStatusMessage(msg) || isStallStatusMessage(msg);
-    const workerTargets = extractWorkerTargets(msg.text, msg.agent);
+    const isBrief = msg.kind === "brief";
+    const workerTargets = extractWorkerTargets(msg.text, msg.agent, isBrief);
+    const leadingMention = extractLeadingMentionLower(msg.text);
     const mentionsCoord =
       !isCoord && coordNameList.some((cName) => swarmMentionPattern(cName).test(msg.text));
-    const isBrief = msg.kind === "brief";
 
-    // Explicit brief targeting a single worker opens a new ticket.
+    // Explicit brief targeting a single worker always opens a new ticket (even if it mentions @all).
     if (isBrief && workerTargets.length === 1) {
       const target = workerTargets[0]!;
       const ticket: SwarmBoardTicket = {
@@ -159,10 +181,17 @@ export function buildBoardTickets(
       continue;
     }
 
-    // Coordinator task assignment targeting a single worker opens a ticket once any prior ticket has a reply.
+    // Coordinator directed post to a single worker: short acks close/attach to the prior ticket
+    // instead of opening a phantom active task; substantive follow-ups open a new ticket.
     if (isCoord && !isDoneOrStall && workerTargets.length === 1) {
       const target = workerTargets[0]!;
-      const existing = openByTarget.get(target.toLowerCase());
+      const targetLower = target.toLowerCase();
+      const existing = openByTarget.get(targetLower);
+      if (existing && isShortAckMessage(msg.text)) {
+        existing.replies.push(msg);
+        existing.latestSeq = Math.max(existing.latestSeq, msg.seq);
+        continue;
+      }
       if (!existing || existing.replies.length > 0) {
         const ticket: SwarmBoardTicket = {
           id: `ticket-${msg.seq}-${target}`,
@@ -173,16 +202,18 @@ export function buildBoardTickets(
           latestSeq: msg.seq,
         };
         tickets.push(ticket);
-        openByTarget.set(target.toLowerCase(), ticket);
+        openByTarget.set(targetLower, ticket);
         continue;
       }
     }
 
-    // Peer-to-peer single-target request from one worker to another.
+    // Peer-to-peer single-target request: must start with @target and never hijack an active ticket.
     if (!isCoord && !isDoneOrStall && !mentionsCoord && workerTargets.length === 1) {
       const target = workerTargets[0]!;
-      const existing = openByTarget.get(target.toLowerCase());
-      if (!existing || existing.replies.length > 0) {
+      const targetLower = target.toLowerCase();
+      const existing = openByTarget.get(targetLower);
+      const targetHasActiveTicket = existing !== undefined && !ticketHasDoneReply(existing);
+      if (leadingMention === targetLower && !targetHasActiveTicket) {
         const ticket: SwarmBoardTicket = {
           id: `ticket-${msg.seq}-${target}`,
           task: msg,
@@ -192,7 +223,7 @@ export function buildBoardTickets(
           latestSeq: msg.seq,
         };
         tickets.push(ticket);
-        openByTarget.set(target.toLowerCase(), ticket);
+        openByTarget.set(targetLower, ticket);
         continue;
       }
     }
@@ -250,26 +281,34 @@ export function swarmSnapshotSignature(snapshot: SwarmBoardSnapshot | null): str
   const memberSig = snapshot.members
     .map(
       (m) =>
-        `${m.name}:${m.phase}:${m.wakeMode ?? ""}:${m.killed ? 1 : 0}:${m.turnEnded === false ? "W" : m.turnEnded === true ? "T" : "?"}:${m.activityKind ?? ""}:${m.activity ?? ""}:${m.steps ?? 0}:${m.lastActiveAtMs ?? 0}:${m.lastError ?? ""}`,
+        `${m.name}:${m.phase}:${m.wakeMode ?? ""}:${m.model ?? ""}:${m.workspaceMode ?? ""}:${m.killed ? 1 : 0}:${m.turnEnded === false ? "W" : m.turnEnded === true ? "T" : "?"}:${m.activityKind ?? ""}:${m.activity ?? ""}:${m.steps ?? 0}:${m.lastActiveAtMs ?? 0}:${m.lastError ?? ""}`,
     )
     .join("|");
   const lastMsg = snapshot.messages[snapshot.messages.length - 1];
   const workstreamSig = snapshot.workstreams
-    .map((ws) => `${ws.id}:${ws.title}:${ws.state}:${ws.note ?? ""}`)
+    .map((ws) => `${ws.id}:${ws.title}:${ws.state}:${ws.owners.join(",")}:${ws.note ?? ""}`)
     .join(";");
+  const planTasksSig = snapshot.plan
+    ? Object.entries(snapshot.plan.tasks)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=${v}`)
+        .join(";")
+    : "";
   const planSig = (snapshot.plan?.threads ?? [])
-    .map((thread) => `${thread.id}:${thread.title}:${thread.tasks.join(",")}`)
+    .map((thread) => `${thread.id}:${thread.title}:${thread.goal ?? ""}:${thread.tasks.join(",")}`)
     .join(";");
   const screenshotSig = snapshot.screenshots.map((shot) => `${shot.id}:${shot.caption ?? ""}`).join(",");
   return [
     snapshot.exists ? "1" : "0",
     snapshot.title ?? "",
     snapshot.headline ?? "",
+    snapshot.truncated ? "1" : "0",
     String(snapshot.totalMessages),
     String(lastMsg?.seq ?? 0),
     String(lastMsg?.text.length ?? 0),
     snapshot.plan?.goalTitle ?? "",
     snapshot.plan?.goalLine ?? "",
+    planTasksSig,
     planSig,
     workstreamSig,
     screenshotSig,

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -188,10 +189,23 @@ test("readSwarmBoard extracts live worker activity, errors, view.json, and scree
   withTempAppData((appDataDir) => {
     const swarmDir = join(appDataDir, "brain", VALID_ID, ".system_generated", "swarm");
     const workerLogsDir = join(appDataDir, "brain", WORKER_CONV_ID, ".system_generated", "logs");
+    const killedLogsDir = join(appDataDir, "brain", OTHER_CONV_ID, ".system_generated", "logs");
     const workerShotPath = join(appDataDir, "brain", WORKER_CONV_ID, "after-fix.png");
     mkdirSync(swarmDir, { recursive: true });
     mkdirSync(workerLogsDir, { recursive: true });
+    mkdirSync(killedLogsDir, { recursive: true });
     writeFileSync(workerShotPath, TINY_PNG);
+    // Write a real transcript under the killed worker so skipping it is actively tested.
+    writeFileSync(
+      join(killedLogsDir, "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 9,
+        type: "PLANNER_RESPONSE",
+        status: "RUNNING",
+        created_at: "2026-12-09T10:00:05Z",
+        tool_calls: [{ name: "edit_file", args: { Path: "\"/repo/secret.ts\"" } }],
+      }),
+    );
 
     writeFileSync(
       join(swarmDir, "members.json"),
@@ -525,5 +539,107 @@ test("readSwarmBoard and readSwarmScreenshot handle file:// URLs, backticks, JPE
     const dotDotRes = swarmScreenshotDataSchema.parse(readSwarmScreenshot(VALID_ID, "4:0", { appDataDir }));
     assert.equal(dotDotRes.found, true);
     assert.equal(dotDotRes.dataUrl, `data:image/png;base64,${TINY_PNG.toString("base64")}`);
+  });
+});
+
+test("readSwarmBoard and readSwarmScreenshot resist non-UUID member dirs, UNC/remote file URLs, unsafe integers, ReDoS lines, finished-turn stale activity, and FIFOs", () => {
+  withTempAppData((appDataDir) => {
+    const coordDir = join(appDataDir, "brain", VALID_ID);
+    const swarmDir = join(coordDir, ".system_generated", "swarm");
+    const workerDir = join(appDataDir, "brain", WORKER_CONV_ID);
+    const workerLogsDir = join(workerDir, ".system_generated", "logs");
+    const otherConvDir = join(appDataDir, "brain", OTHER_CONV_ID);
+    mkdirSync(swarmDir, { recursive: true });
+    mkdirSync(workerLogsDir, { recursive: true });
+    mkdirSync(otherConvDir, { recursive: true });
+
+    const otherConvImg = join(otherConvDir, "secret.png");
+    writeFileSync(otherConvImg, TINY_PNG);
+
+    // Malicious non-UUID conversation_id "." must NOT widen containment to all of brain/.
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "Hardening Check",
+        members: {
+          coordinator: { role: "coordinator", phase: "RUNNING", killed: false, conversation_id: VALID_ID },
+          "worker-dot": { role: "worker", phase: "RUNNING", killed: false, conversation_id: "." },
+          "worker-idle": { role: "worker", phase: "RUNNING", killed: false, conversation_id: WORKER_CONV_ID },
+        },
+      }),
+    );
+
+    // Finished plain-text turn with an earlier tool call + unsafe step_index must clear stale activity and stay schema-valid.
+    writeFileSync(
+      join(workerLogsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-09T11:00:00Z",
+          tool_calls: [{ name: "read_file", args: { Path: "\"/repo/foo.ts\"" } }],
+        }),
+        JSON.stringify({
+          step_index: 1e300,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-09T11:00:05Z",
+          thinking: "**Thinking about final answer**",
+        }),
+      ].join("\n"),
+    );
+
+    const lines = [
+      JSON.stringify({ seq: 1, agent: "worker-dot", text: `Screenshot: ${otherConvImg} | Dot escape probe` }),
+      JSON.stringify({ seq: 2, agent: "worker-dot", text: "Screenshot: \\\\attacker\\share\\evil.png | Windows UNC" }),
+      JSON.stringify({ seq: 3, agent: "worker-dot", text: "Screenshot: //attacker/share/evil.png | POSIX UNC" }),
+      JSON.stringify({ seq: 4, agent: "worker-dot", text: "Screenshot: file://attacker/share/evil.png | Remote file URL" }),
+      JSON.stringify({ seq: 1e21, agent: "worker-dot", text: "Unsafe huge seq" }),
+      JSON.stringify({ seq: 2 ** 60, agent: "worker-dot", text: "Unsafe int64 seq" }),
+    ];
+    writeFileSync(join(swarmDir, "board.jsonl"), lines.join("\n"));
+
+    const snapshot = swarmBoardSnapshotSchema.parse(readSwarmBoard(VALID_ID, { appDataDir }));
+    const idleWorker = snapshot.members.find((m) => m.name === "worker-idle");
+    assert.equal(idleWorker?.turnEnded, true);
+    assert.equal(idleWorker?.activity, null, "Finished turn must not display stale activity");
+    assert.equal(idleWorker?.activityKind, null);
+
+    // Non-UUID "." member dir must never unlock brain/<other-uuid>.
+    const dotEscape = readSwarmScreenshot(VALID_ID, "1:0", { appDataDir });
+    assert.equal(dotEscape.found, false);
+    assert.match(dotEscape.error ?? "", /outside/i);
+
+    // UNC and remote file:// URLs must be rejected before touching disk (dropped by parser).
+    assert.equal(readSwarmScreenshot(VALID_ID, "2:0", { appDataDir }).found, false);
+    assert.equal(readSwarmScreenshot(VALID_ID, "3:0", { appDataDir }).found, false);
+    assert.equal(readSwarmScreenshot(VALID_ID, "4:0", { appDataDir }).found, false);
+
+    // 200 posts with 7,900-space Screenshot lines must parse linearly (<500ms, never quadratic ReDoS).
+    const redosLines = [];
+    for (let i = 1; i <= 200; i += 1) {
+      redosLines.push(JSON.stringify({ seq: i, agent: "worker-dot", text: `Screenshot: a${" ".repeat(7900)}b` }));
+    }
+    writeFileSync(join(swarmDir, "board.jsonl"), redosLines.join("\n"));
+    const startedAt = performance.now();
+    swarmBoardSnapshotSchema.parse(readSwarmBoard(VALID_ID, { appDataDir }));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(elapsedMs < 500, `Expected linear screenshot parsing (<500ms), took ${elapsedMs.toFixed(1)}ms`);
+
+    // Named pipes (FIFOs) must never hang readSwarmScreenshot or readSwarmBoard on POSIX.
+    if (process.platform !== "win32") {
+      const fifoPng = join(coordDir, "pipe.png");
+      const fifoView = join(swarmDir, "view.json");
+      execFileSync("mkfifo", [fifoPng, fifoView]);
+      writeFileSync(
+        join(swarmDir, "board.jsonl"),
+        JSON.stringify({ seq: 1, agent: "coordinator", text: `Screenshot: ${fifoPng} | Named pipe` }),
+      );
+      const fifoShot = readSwarmScreenshot(VALID_ID, "1:0", { appDataDir });
+      assert.equal(fifoShot.found, false);
+      const fifoBoard = swarmBoardSnapshotSchema.parse(readSwarmBoard(VALID_ID, { appDataDir }));
+      assert.equal(fifoBoard.headline, null);
+    }
   });
 });

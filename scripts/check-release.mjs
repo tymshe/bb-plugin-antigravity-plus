@@ -588,7 +588,7 @@ for (const typedMod of [
 // Node built-ins or host-only SDK entrypoints, and built dist/app.js must tree-shake server code.
 const appModules = collectRuntimeModules(["app.tsx"]);
 const FORBIDDEN_APP_IMPORT_RE =
-  /from\s+["'](?:node:[^"']+|@get-bb\/plugin-sdk\/host(?:\/[^"']+)?)["']/;
+  /(?:from\s+|import\s*\(?\s*)["'](?:node:[^"']+|(?:fs|fs\/promises|path|os|child_process|crypto|url|net|http|https|stream|readline|worker_threads|zlib|util)|@get-bb\/plugin-sdk\/host(?:\/[^"']+)?)["']/;
 for (const mod of appModules) {
   const srcNoComments = stripComments(readUtf8(mod));
   const forbidden = srcNoComments.match(FORBIDDEN_APP_IMPORT_RE);
