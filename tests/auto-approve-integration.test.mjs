@@ -131,3 +131,109 @@ for (const enabled of [true, false]) {
     assert.ok(!persisted.tasks.some(task => task.taskId === 'orphan-call-1'), 'settled orphan task must be removed from disk');
   });
 }
+
+test('Full access enforces subagentsDisabled while auto-approving sandbox escapes, and turn/steer rejects policy changes', { skip: process.platform === 'win32' }, async t => {
+  const { root, env } = setupFakeAgy(t, agentFixture);
+  await withHost(env, async ({ call, waitFor, reply, messages }) => {
+    const params = sessionParams(root);
+    const fullDisabledOptions = {
+      ...params.options,
+      permissionMode: 'full',
+      permissionEscalation: 'ask',
+      providerOptions: {
+        ...params.options.providerOptions,
+        autoApprove: false,
+        promptOnSandboxEscape: true,
+        subagentsDisabled: true,
+      },
+    };
+    const started = await call('thread/start', { ...params, options: fullDisabledOptions });
+    assert.ok(started.result?.providerThreadId, JSON.stringify(started));
+
+    // 1. In Full access with subagentsDisabled, invoke_subagent must be denied without prompting the user.
+    const beforeSubagent = messages.length;
+    const subTurn = await call('turn/start', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      clientRequestId: 'creq_23456789aa',
+      input: [{ type: 'text', text: 'subagent-test' }],
+      options: fullDisabledOptions,
+    });
+    assert.ok(subTurn.result, JSON.stringify(subTurn));
+    const subagentResult = await waitFor(m => messages.indexOf(m) >= beforeSubagent &&
+      m.params?.deltas?.some(d => d.kind === 'item.textDelta'));
+    assert.match(JSON.stringify(subagentResult), /\\"optionId\\":\\"no\\"/, 'Full access with subagentsDisabled must deny invoke_subagent');
+    await waitFor(m => messages.indexOf(m) >= beforeSubagent && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(messages.slice(beforeSubagent).some(m => m.method === 'interaction/request'), false);
+
+    // 2. Non-subagent commands, including BypassSandbox escapes, must still auto-approve in Full access.
+    const beforeEscape = messages.length;
+    const escapeTurn = await call('turn/start', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      clientRequestId: 'creq_23456789bb',
+      input: [{ type: 'text', text: 'sandbox-escape-test' }],
+      options: fullDisabledOptions,
+    });
+    assert.ok(escapeTurn.result, JSON.stringify(escapeTurn));
+    const escapeResult = await waitFor(m => messages.indexOf(m) >= beforeEscape &&
+      m.params?.deltas?.some(d => d.kind === 'item.textDelta'));
+    assert.match(JSON.stringify(escapeResult), /\\"optionId\\":\\"yes\\"/, 'Full access with subagentsDisabled must still auto-approve sandbox-escape commands');
+    await waitFor(m => messages.indexOf(m) >= beforeEscape && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(messages.slice(beforeEscape).some(m => m.method === 'interaction/request'), false);
+
+    // 3. A queued turn/steer that flips approval or subagent settings must be rejected without mutating the active turn's policy.
+    const askOptions = {
+      ...params.options,
+      permissionMode: 'accept-edits',
+      permissionEscalation: 'ask',
+      providerOptions: {
+        ...params.options.providerOptions,
+        autoApprove: false,
+        promptOnSandboxEscape: true,
+        subagentsDisabled: true,
+      },
+    };
+    const beforeSteerTurn = messages.length;
+    const steerTurn = await call('turn/start', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      clientRequestId: 'creq_23456789cc',
+      input: [{ type: 'text', text: 'test' }],
+      options: askOptions,
+    });
+    assert.ok(steerTurn.result, JSON.stringify(steerTurn));
+    const pendingPrompt = await waitFor(m => messages.indexOf(m) >= beforeSteerTurn && m.method === 'interaction/request');
+    const changedSteer = await call('turn/steer', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789dd',
+      input: [{ type: 'text', text: 'flip policy' }],
+      options: {
+        ...askOptions,
+        providerOptions: { ...askOptions.providerOptions, autoApprove: true, subagentsDisabled: false },
+      },
+    });
+    assert.ok(changedSteer.error, `turn/steer changing policy must be rejected: ${JSON.stringify(changedSteer)}`);
+    assert.match(changedSteer.error.message, /Permission or subagent settings changed/i);
+
+    // An unchanged turn/steer on the same active policy is still accepted.
+    const sameSteer = await call('turn/steer', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789ee',
+      input: [{ type: 'text', text: 'keep policy' }],
+      options: askOptions,
+    });
+    assert.ok(sameSteer.result, `turn/steer with unchanged policy must succeed: ${JSON.stringify(sameSteer)}`);
+
+    reply(pendingPrompt.id, { decision: 'allow_once', grantedPermissions: null });
+    // The queued steer runs within the same open turn right after the first prompt finishes; resolve its prompt before turn.boundary.
+    const steeredPrompt = await waitFor(m => messages.indexOf(m) > messages.indexOf(pendingPrompt) && m.method === 'interaction/request');
+    reply(steeredPrompt.id, { decision: 'allow_once', grantedPermissions: null });
+    const afterSteeredPrompt = messages.indexOf(steeredPrompt);
+    await waitFor(m => messages.indexOf(m) > afterSteeredPrompt && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+  });
+});

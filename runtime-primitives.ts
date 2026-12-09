@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -29,6 +40,63 @@ const lockWait = new Int32Array(new SharedArrayBuffer(4));
 
 function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
+}
+
+export type BoundedFileReadResult =
+  | { readonly ok: true; readonly content: string }
+  | { readonly ok: false; readonly reason: "missing" | "too-large" | "not-regular-file" | "error" };
+
+/**
+ * Reads a regular non-symlink UTF-8 file up to `maxBytes` without blocking on FIFOs.
+ */
+export function readBoundedRegularFile(filePath: string, maxBytes: number): BoundedFileReadResult {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError(`maxBytes must be a non-negative integer, received ${String(maxBytes)}`);
+  }
+  let linkStat;
+  try {
+    linkStat = lstatSync(filePath);
+  } catch (error) {
+    return { ok: false, reason: hasCode(error, "ENOENT") ? "missing" : "error" };
+  }
+  if (!linkStat.isFile()) return { ok: false, reason: "not-regular-file" };
+  if (linkStat.size > maxBytes) return { ok: false, reason: "too-large" };
+
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NONBLOCK ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) return { ok: false, reason: "missing" };
+    if (hasCode(error, "ELOOP")) return { ok: false, reason: "not-regular-file" };
+    return { ok: false, reason: "error" };
+  }
+  try {
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) return { ok: false, reason: "not-regular-file" };
+    if (fdStat.size > maxBytes) return { ok: false, reason: "too-large" };
+    const capacity = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(65_536, capacity));
+    for (;;) {
+      const remaining = capacity - total;
+      if (remaining <= 0) break;
+      const count = readSync(fd, scratch, 0, Math.min(scratch.length, remaining), null);
+      if (count <= 0) break;
+      total += count;
+      if (total > maxBytes) return { ok: false, reason: "too-large" };
+      chunks.push(Buffer.from(scratch.subarray(0, count)));
+    }
+    return { ok: true, content: Buffer.concat(chunks, total).toString("utf8") };
+  } catch {
+    return { ok: false, reason: "error" };
+  } finally {
+    try { closeSync(fd); } catch { /* Best-effort close. */ }
+  }
 }
 
 export function withFileLock<T>(

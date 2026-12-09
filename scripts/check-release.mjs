@@ -559,11 +559,11 @@ for (const mod of shippedModules) {
     fail(`Imported runtime module "${mod}" is missing from package.json "files" / npm pack output`);
   }
 }
-// Security boundary fitness check: pure auth and quota modules must never read file contents,
+// Security boundary fitness check: pure auth, quota, and policy modules must never read file contents,
 // spawn subprocesses, or touch OS keychains.
 const FORBIDDEN_AUTH_IMPORT_RE = /from\s+["'](?:node:)?child_process["']|["'](?:\/usr\/bin\/)?security["']/;
 const FORBIDDEN_AUTH_CALL_RE = /\b(readFileSync|readFile|openSync|createReadStream|execFile|execFileSync|execSync|spawn|spawnSync)\s*\(/;
-for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
+for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts", "subagents.ts"]) {
   const srcNoComments = readUtf8(authMod).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
   const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
   if (forbidden) {
@@ -571,11 +571,14 @@ for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
   }
 }
 // Type-safety boundary fitness check (AGENTS.md): keep SDK-typed dialect, coexistence,
-// transcript tracker, and Swarm board modules free of unchecked `as any` casts.
+// transcript tracker, policy, quota, primitive, and Swarm board modules free of unchecked `as any` casts.
 for (const typedMod of [
   "dialect.ts",
   "builtin-provider.ts",
   "auto-compaction.ts",
+  "subagents.ts",
+  "quota-limit.ts",
+  "runtime-primitives.ts",
   "swarm-contract.ts",
   "swarm-board.ts",
   "swarm-view.ts",

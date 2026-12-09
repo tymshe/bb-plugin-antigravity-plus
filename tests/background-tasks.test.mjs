@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readFileSync, existsSync, readdirSync, chmodSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readFileSync, existsSync, readdirSync, chmodSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { createBackgroundTaskTracker, normalizeFileUri, deriveTranscriptPathFromLogFile, extractToolOutputText, withTaskStateLock } from '../background-tasks.ts';
@@ -998,3 +999,63 @@ test(
     );
   },
 );
+
+test('oversized background-tasks.json (> 1 MiB) is preserved untouched and writes never exceed 1 MiB', t => {
+  const path = statePath(t);
+  const oversizedTask = {
+    threadId: 'thr-big',
+    taskId: 'big-bg',
+    taskType: 'local_bash',
+    description: 'x'.repeat(1_100_000),
+    parentToolCallId: 'tool-big',
+    startedAt: Date.now(),
+  };
+  const originalRaw = `${JSON.stringify({ version: 1, tasks: [oversizedTask] })}\n`;
+  assert.ok(Buffer.byteLength(originalRaw, 'utf8') > 1024 * 1024);
+  writeFileSync(path, originalRaw);
+
+  const tr = tracker(t, { persistPath: path });
+  tr.handleToolEventForThread('thr-small', command('small-bg'));
+  tr.dispose();
+  assert.equal(
+    readFileSync(path, 'utf8'),
+    originalRaw,
+    'oversized background-tasks.json must be preserved rather than overwritten',
+  );
+
+  // Near-limit state file: adding an entry that pushes over 1 MiB must not write > 1 MiB,
+  // while removing an existing task still shrinks and saves the file.
+  const nearLimitPath = statePath(t);
+  const existingBig = {
+    threadId: 'thr-near',
+    taskId: 'existing-near',
+    taskType: 'local_bash',
+    description: 'a'.repeat(1_000_000),
+    parentToolCallId: 'tool-near',
+    startedAt: Date.now(),
+  };
+  writeFileSync(nearLimitPath, `${JSON.stringify({ version: 1, tasks: [existingBig] })}\n`);
+  const tr2 = tracker(t, { persistPath: nearLimitPath });
+  tr2.handleToolEventForThread('thr-near', command('overflow-bg', {
+    rawInput: { CommandLine: 'echo hi', toolSummary: 'b'.repeat(60_000) },
+  }));
+  assert.ok(Buffer.byteLength(readFileSync(nearLimitPath, 'utf8'), 'utf8') <= 1024 * 1024, 'persisted state must never exceed 1 MiB');
+  const afterOverflow = JSON.parse(readFileSync(nearLimitPath, 'utf8'));
+  assert.deepEqual(afterOverflow.tasks.map(task => task.taskId), ['existing-near'], 'existing disk record keeps priority over an overflowing new record');
+
+  // Reconciling the existing near-limit task frees space on disk cleanly.
+  const closed = tr2.handleInboundRequest({ method: 'thread/resume', params: { threadId: 'thr-near' } });
+  assert.equal(closed.length, 1);
+  const afterRemove = JSON.parse(readFileSync(nearLimitPath, 'utf8'));
+  assert.ok(!afterRemove.tasks.some(task => task.taskId === 'existing-near'), 'removal must succeed even when state was near 1 MiB');
+  assert.ok(Buffer.byteLength(readFileSync(nearLimitPath, 'utf8'), 'utf8') <= 1024 * 1024);
+});
+
+test('a named pipe at background-tasks.json does not hang the host or get overwritten', { skip: process.platform === 'win32' }, t => {
+  const path = statePath(t);
+  execFileSync('mkfifo', [path]);
+  const tr = tracker(t, { persistPath: path });
+  tr.handleToolEventForThread('thr-fifo', command('fifo-bg'));
+  tr.dispose();
+  assert.equal(lstatSync(path).isFIFO(), true, 'FIFO state path must not hang or be replaced');
+});

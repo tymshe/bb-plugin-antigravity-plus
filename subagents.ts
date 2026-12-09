@@ -1,135 +1,554 @@
 import { BoundedSet } from "./runtime-primitives.ts";
-import { threadStartParamsSchema, threadResumeParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  threadStartParamsSchema,
+  threadResumeParamsSchema,
+  threadForkParamsSchema,
+  turnStartParamsSchema,
+  turnSteerParamsSchema,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import { experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 
-export const ANTIGRAVITY_SUBAGENT_TOOLS: ReadonlySet<string> = new Set(["invoke_subagent", "define_subagent", "manage_subagents", "send_message"]);
-const titles = new Set(["invoke subagent", "running subagent", "subagent launched", "define subagent", "defining subagent", "manage subagents", "listing subagents", "stopping subagents", "send message", "messaging subagent"]);
+export const ANTIGRAVITY_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
+  "invoke_subagent",
+  "define_subagent",
+  "manage_subagents",
+  "send_message",
+]);
+const SUBAGENT_TITLES = new Set([
+  "invoke subagent",
+  "running subagent",
+  "subagent launched",
+  "define subagent",
+  "defining subagent",
+  "manage subagents",
+  "listing subagents",
+  "stopping subagents",
+  "send message",
+  "messaging subagent",
+]);
 
-export const BB_SUBAGENT_DELEGATION_INSTRUCTIONS = "Native Antigravity subagent tools (invoke_subagent, define_subagent, manage_subagents, send_message) are disabled for this thread. Do not call invoke_subagent, define_subagent, manage_subagents, or send_message. When you need to delegate work to subagents or run parallel agent tasks, use BB threads via the bb CLI (bb thread spawn --parent-self ..., bb thread wait ..., bb thread tell ...) or perform the task directly in this thread.";
+export const BB_SUBAGENT_DELEGATION_INSTRUCTIONS =
+  "Native Antigravity subagent tools (invoke_subagent, define_subagent, manage_subagents, send_message) are disabled for this thread. Do not call invoke_subagent, define_subagent, manage_subagents, or send_message. When you need to delegate work to subagents or run parallel agent tasks, use BB threads via the bb CLI (bb thread spawn --parent-self ..., bb thread wait ..., bb thread tell ...) or perform the task directly in this thread.";
+
+export const STEER_POLICY_CHANGE_ERROR =
+  "Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.";
+export const SUBAGENTS_DISABLED_ERROR = "Native subagents are disabled for this thread.";
+
+const VALID_APPROVAL_DECISIONS = new Set(["allow_once", "allow_for_session", "deny"]);
+
+export type ApprovalMode =
+  | { readonly kind: "ask" }
+  | { readonly kind: "auto-in-sandbox" }
+  | { readonly kind: "auto-all" }
+  | { readonly kind: "restricted-full" };
+
+export interface ThreadPolicy {
+  readonly approvalMode: ApprovalMode;
+  readonly subagentsEnabled: boolean;
+  readonly permissionMode?: string;
+  readonly permissionEscalation?: string | null;
+}
+
+export type ApprovalDecision =
+  | { readonly kind: "forward" }
+  | { readonly kind: "deny" }
+  | { readonly kind: "deny-error"; readonly message: string }
+  | { readonly kind: "allow"; readonly decision: "allow_once" | "allow_for_session" };
+
+export interface PolicyRequestError {
+  readonly id: string | number;
+  readonly message: string;
+}
 
 export function isNativeSubagentTool(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const name = value.trim().toLowerCase();
-  return ANTIGRAVITY_SUBAGENT_TOOLS.has(name) || titles.has(name) || /^(?:define subagent\s+\S+|message\s+\S+|list subagents|stop subagents?|manage subagents)$/i.test(name);
+  return (
+    ANTIGRAVITY_SUBAGENT_TOOLS.has(name) ||
+    SUBAGENT_TITLES.has(name) ||
+    /^(?:define subagent\s+\S+|message\s+\S+|list subagents|stop subagents?|manage subagents)$/i.test(name)
+  );
 }
 
-export function resolveProviderSubagentsEnabled(providerOptions: Record<string, unknown> | undefined, previousValue = true): boolean {
+export function resolveProviderSubagentsEnabled(
+  providerOptions: Record<string, unknown> | undefined,
+  previousValue = true,
+): boolean {
   if (providerOptions?.providerSubagentsEnabled === false || providerOptions?.subagentsDisabled === true) return false;
   if (providerOptions?.providerSubagentsEnabled === true || providerOptions?.subagentsDisabled === false) return true;
   return previousValue;
 }
 
-export function mergeSubagentInstructions(existing: string | null | undefined, providerSubagentsEnabled: boolean): string | undefined {
+export function mergeSubagentInstructions(
+  existing: string | null | undefined,
+  providerSubagentsEnabled: boolean,
+): string | undefined {
   if (providerSubagentsEnabled) return existing ?? undefined;
   if (existing?.includes(BB_SUBAGENT_DELEGATION_INSTRUCTIONS)) return existing;
   return existing ? `${existing}\n\n${BB_SUBAGENT_DELEGATION_INSTRUCTIONS}` : BB_SUBAGENT_DELEGATION_INSTRUCTIONS;
 }
 
-function record(value: unknown): Record<string, any> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : undefined;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasJsonRpcId(value: unknown): value is string | number {
+  return typeof value === "string" || typeof value === "number";
+}
+
+function resolveApprovalMode(
+  rawPermissionMode: string | undefined,
+  permissionMode: string | undefined,
+  permissionEscalation: string | null | undefined,
+  providerOptions: Record<string, unknown> | undefined,
+  subagentsEnabled: boolean,
+  previousMode?: ApprovalMode,
+): ApprovalMode {
+  if (permissionMode === "full") {
+    return subagentsEnabled ? { kind: "ask" } : { kind: "restricted-full" };
+  }
+  if (permissionMode === "auto") {
+    return { kind: "ask" };
+  }
+  if (permissionMode === "accept-edits" && permissionEscalation === "ask") {
+    if (providerOptions?.autoApprove === true) {
+      return providerOptions.promptOnSandboxEscape === false
+        ? { kind: "auto-all" }
+        : { kind: "auto-in-sandbox" };
+    }
+    if (providerOptions?.autoApprove === false) {
+      return { kind: "ask" };
+    }
+    if (rawPermissionMode === undefined && previousMode) {
+      return previousMode;
+    }
+    return { kind: "ask" };
+  }
+  if (rawPermissionMode === undefined && permissionMode === undefined && previousMode) {
+    return previousMode;
+  }
+  return { kind: "ask" };
+}
+
+function resolveNextPolicy(
+  method: string,
+  requestOptions: Record<string, unknown> | undefined,
+  previousPolicy: ThreadPolicy | undefined,
+  wasReleasedDisabled: boolean,
+): ThreadPolicy {
+  const providerOptions = isRecord(requestOptions?.providerOptions) ? requestOptions.providerOptions : undefined;
+  const preservePrevious = method === "turn/start" || method === "turn/steer" || method === "thread/fork";
+  const previousEnabled = preservePrevious
+    ? previousPolicy?.subagentsEnabled
+    : method === "thread/resume" && wasReleasedDisabled
+      ? false
+      : undefined;
+  const subagentsEnabled = resolveProviderSubagentsEnabled(providerOptions, previousEnabled);
+  const rawPermissionMode = typeof requestOptions?.permissionMode === "string" ? requestOptions.permissionMode : undefined;
+  const rawEscalation = typeof requestOptions?.permissionEscalation === "string"
+    ? requestOptions.permissionEscalation
+    : requestOptions?.permissionEscalation === null
+      ? null
+      : undefined;
+  const permissionMode = rawPermissionMode ?? (preservePrevious ? previousPolicy?.permissionMode : undefined);
+  const permissionEscalation = rawEscalation !== undefined
+    ? rawEscalation
+    : (preservePrevious ? previousPolicy?.permissionEscalation : undefined);
+  const approvalMode = resolveApprovalMode(
+    rawPermissionMode,
+    permissionMode,
+    permissionEscalation,
+    providerOptions,
+    subagentsEnabled,
+    preservePrevious ? previousPolicy?.approvalMode : undefined,
+  );
+  return {
+    approvalMode,
+    subagentsEnabled,
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(permissionEscalation !== undefined ? { permissionEscalation } : {}),
+  };
+}
+
+function policiesMatch(left: ThreadPolicy, right: ThreadPolicy): boolean {
+  return (
+    left.subagentsEnabled === right.subagentsEnabled &&
+    left.approvalMode.kind === right.approvalMode.kind &&
+    left.permissionMode === right.permissionMode &&
+    left.permissionEscalation === right.permissionEscalation
+  );
+}
+
+function parseApprovalEnvelope(message: unknown): {
+  id: string | number;
+  threadId: string;
+  payload: Record<string, unknown>;
+  subject: Record<string, unknown>;
+  availableDecisions: unknown[];
+} | null {
+  if (!isRecord(message)) return null;
+  if (message.jsonrpc !== "2.0" || message.method !== "interaction/request" || !hasJsonRpcId(message.id)) {
+    return null;
+  }
+  const params = isRecord(message.params) ? message.params : null;
+  const threadId = typeof params?.threadId === "string" ? params.threadId : null;
+  const payload = isRecord(params?.payload) ? params.payload : null;
+  const subject = isRecord(payload?.subject) ? payload.subject : null;
+  if (!threadId || !payload || !subject || payload.kind !== "approval" || !Array.isArray(payload.availableDecisions)) {
+    return null;
+  }
+  return { id: message.id, threadId, payload, subject, availableDecisions: payload.availableDecisions };
+}
+
+function isNativeSubagentSubject(subject: Record<string, unknown>): boolean {
+  if (subject.kind !== "tool_use") return false;
+  const tool = typeof subject.tool === "string" ? subject.tool.trim().toLowerCase() : "";
+  if (tool) return ANTIGRAVITY_SUBAGENT_TOOLS.has(tool);
+  const presentation = isRecord(subject.presentation) ? subject.presentation : null;
+  const label = isRecord(presentation?.label) ? presentation.label : null;
+  return isNativeSubagentTool(presentation?.title) || isNativeSubagentTool(label?.pending);
+}
+
+function allowDecisionForPayload(
+  payload: Record<string, unknown>,
+  subject: Record<string, unknown>,
+  availableDecisions: unknown[],
+): ApprovalDecision {
+  if (
+    typeof subject.itemId !== "string" ||
+    (subject.kind !== "command" && subject.kind !== "file_change" && subject.kind !== "tool_use") ||
+    !(payload.reason === null || typeof payload.reason === "string") ||
+    !availableDecisions.every(value => typeof value === "string" && VALID_APPROVAL_DECISIONS.has(value))
+  ) {
+    return { kind: "forward" };
+  }
+  if (
+    subject.kind === "command" &&
+    (typeof subject.command !== "string" ||
+      !Array.isArray(subject.actions) ||
+      !(subject.cwd === null || typeof subject.cwd === "string") ||
+      subject.sessionGrant !== null)
+  ) {
+    return { kind: "forward" };
+  }
+  if (
+    subject.kind === "file_change" &&
+    (!(subject.writeScope === null || typeof subject.writeScope === "string") || subject.sessionGrant !== null)
+  ) {
+    return { kind: "forward" };
+  }
+  if (subject.kind === "tool_use") {
+    const presentation = isRecord(subject.presentation) ? subject.presentation : null;
+    const icon = isRecord(presentation?.icon) ? presentation.icon : null;
+    const label = isRecord(presentation?.label) ? presentation.label : null;
+    if (
+      typeof subject.tool !== "string" ||
+      typeof icon?.glyph !== "string" ||
+      typeof label?.pending !== "string" ||
+      typeof label?.completed !== "string"
+    ) {
+      return { kind: "forward" };
+    }
+  }
+  if (availableDecisions.includes("allow_once")) return { kind: "allow", decision: "allow_once" };
+  if (availableDecisions.includes("allow_for_session")) return { kind: "allow", decision: "allow_for_session" };
+  return { kind: "forward" };
+}
+
+function transformOutboundRequest(
+  line: string,
+  request: Record<string, unknown>,
+  params: Record<string, unknown>,
+  policy: ThreadPolicy,
+): { line: string; parsed: Record<string, unknown> } {
+  if (policy.subagentsEnabled) return { line, parsed: request };
+  const originalOptions = isRecord(params.options) ? params.options : {};
+  const instructions = mergeSubagentInstructions(
+    typeof originalOptions.instructions === "string" ? originalOptions.instructions : undefined,
+    false,
+  );
+  const nextOptions: Record<string, unknown> = {
+    ...originalOptions,
+    instructions,
+    // The shared ACP bridge resolves permissionMode "full" before emitting interaction/request.
+    // Downgrade the bridge policy while the host keeps Full intent for non-subagent tools.
+    ...(policy.approvalMode.kind === "restricted-full"
+      ? {
+          permissionMode: "accept-edits",
+          permissionScope: "workspace",
+          approvalReviewer: "user",
+          permissionEscalation: "ask",
+        }
+      : {}),
+  };
+  const transformed: Record<string, unknown> = { ...request, params: { ...params, options: nextOptions } };
+  return { line: JSON.stringify(transformed), parsed: transformed };
 }
 
 export function createSubagentController(options: { replyToBridge?: (line: string) => void } = {}) {
-  const threads = new Map<string, boolean>();
+  const policies = new Map<string, ThreadPolicy>();
   const releasedDisabledThreads = new BoundedSet<string>(512);
-  function isSubagentsDisabled(threadId: string): boolean { return threads.get(threadId) === false; }
+
+  function isSubagentsDisabled(threadId: string): boolean {
+    return policies.get(threadId)?.subagentsEnabled === false;
+  }
+
+  function usesRestrictedFullAccess(threadId: string): boolean {
+    return policies.get(threadId)?.approvalMode.kind === "restricted-full";
+  }
+
+  function getThreadPolicy(threadId: string): ThreadPolicy | undefined {
+    return policies.get(threadId);
+  }
+
   function clearThread(threadId: string): void {
-    threads.delete(threadId);
+    policies.delete(threadId);
     releasedDisabledThreads.delete(threadId);
   }
+
   function onThreadStop(threadId: string): void {
     if (isSubagentsDisabled(threadId)) releasedDisabledThreads.add(threadId);
-    threads.delete(threadId);
+    policies.delete(threadId);
   }
+
   function snapshotThread(threadId: string) {
     return {
       threadId,
-      hadEnabled: threads.has(threadId),
-      enabled: threads.get(threadId),
+      policy: policies.get(threadId),
       wasReleasedDisabled: releasedDisabledThreads.has(threadId),
     };
   }
+
   function restoreThread(snapshot: ReturnType<typeof snapshotThread>): void {
-    if (snapshot.hadEnabled && snapshot.enabled !== undefined) threads.set(snapshot.threadId, snapshot.enabled);
-    else threads.delete(snapshot.threadId);
+    if (snapshot.policy !== undefined) policies.set(snapshot.threadId, snapshot.policy);
+    else policies.delete(snapshot.threadId);
     if (snapshot.wasReleasedDisabled) releasedDisabledThreads.add(snapshot.threadId);
     else releasedDisabledThreads.delete(snapshot.threadId);
   }
-  function prepareRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean; commit: () => void } {
+
+  function prepareRequest(
+    line: string,
+    parsed?: unknown,
+  ): {
+    line: string;
+    parsed: unknown;
+    providerSubagentsEnabled: boolean;
+    policyError?: PolicyRequestError;
+    commit: () => void;
+  } {
     const noop = () => {};
-    if (parsed === undefined) { try { parsed = JSON.parse(line); } catch { return { line, parsed: null, providerSubagentsEnabled: true, commit: noop }; } }
-    const request = record(parsed);
-    const params = record(request?.params);
-    const threadId = params?.threadId;
-    if (typeof threadId !== "string") return { line, parsed, providerSubagentsEnabled: true, commit: noop };
-    if (request?.method === "thread/stop" || request?.method === "thread/discard") {
-      const commit = request.method === "thread/stop" ? () => onThreadStop(threadId) : () => clearThread(threadId);
+    if (parsed === undefined) {
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return { line, parsed: null, providerSubagentsEnabled: true, commit: noop };
+      }
+    }
+    const request = isRecord(parsed) ? parsed : undefined;
+    const params = isRecord(request?.params) ? request.params : undefined;
+    const threadId = typeof params?.threadId === "string" ? params.threadId : undefined;
+    if (!request || !params || !threadId) {
+      return { line, parsed, providerSubagentsEnabled: true, commit: noop };
+    }
+    const method = typeof request.method === "string" ? request.method : "";
+    if (method === "thread/stop" || method === "thread/discard") {
+      const commit = method === "thread/stop" ? () => onThreadStop(threadId) : () => clearThread(threadId);
       return { line, parsed, providerSubagentsEnabled: true, commit };
     }
-    const method = request?.method;
-    const isTurnOrFork =
-      method === "thread/start" ||
-      method === "thread/resume" ||
-      method === "thread/fork" ||
-      method === "turn/start" ||
-      method === "turn/steer";
-    if (!isTurnOrFork) return { line, parsed, providerSubagentsEnabled: !isSubagentsDisabled(threadId), commit: noop };
-    const schema = method === "thread/start" ? threadStartParamsSchema : method === "thread/resume" ? threadResumeParamsSchema : method === "turn/start" ? turnStartParamsSchema : undefined;
-    const validated = schema?.safeParse(params);
-    const requestOptions = record(validated?.success ? validated.data.options : params?.options);
-    const preservePrevious = method === "turn/start" || method === "turn/steer" || method === "thread/fork";
-    const previous = preservePrevious ? threads.get(threadId)
-      : method === "thread/resume" && releasedDisabledThreads.has(threadId) ? false
-      : undefined;
-    const enabled = resolveProviderSubagentsEnabled(record(requestOptions?.providerOptions), previous);
+    const schema =
+      method === "thread/start"
+        ? threadStartParamsSchema
+        : method === "thread/resume"
+          ? threadResumeParamsSchema
+          : method === "thread/fork"
+            ? threadForkParamsSchema
+            : method === "turn/start"
+              ? turnStartParamsSchema
+              : method === "turn/steer"
+                ? turnSteerParamsSchema
+                : undefined;
+    if (!schema) {
+      return { line, parsed, providerSubagentsEnabled: !isSubagentsDisabled(threadId), commit: noop };
+    }
+
+    const validated = schema.safeParse(params);
+    const requestOptions = validated.success
+      ? (isRecord(validated.data.options) ? validated.data.options : undefined)
+      : (isRecord(params.options) ? params.options : undefined);
+    const previousPolicy = policies.get(threadId);
+    const nextPolicy = resolveNextPolicy(
+      method,
+      requestOptions,
+      previousPolicy,
+      releasedDisabledThreads.has(threadId),
+    );
+
+    // Queued turn/steer arrives while the current turn can still have pending approvals.
+    // Never mutate the active turn's policy; reject steers that change approval or subagent settings.
+    if (method === "turn/steer") {
+      if (previousPolicy && !policiesMatch(previousPolicy, nextPolicy)) {
+        return {
+          line,
+          parsed,
+          providerSubagentsEnabled: previousPolicy.subagentsEnabled,
+          ...(hasJsonRpcId(request.id)
+            ? { policyError: { id: request.id, message: STEER_POLICY_CHANGE_ERROR } }
+            : {}),
+          commit: noop,
+        };
+      }
+      const effective = previousPolicy ?? nextPolicy;
+      const outbound = transformOutboundRequest(line, request, params, effective);
+      return {
+        line: outbound.line,
+        parsed: outbound.parsed,
+        providerSubagentsEnabled: effective.subagentsEnabled,
+        commit: noop,
+      };
+    }
+
     const commit = () => {
       releasedDisabledThreads.delete(threadId);
-      threads.set(threadId, enabled);
+      policies.set(threadId, nextPolicy);
     };
-    if (enabled) return { line, parsed, providerSubagentsEnabled: enabled, commit };
-    const originalOptions = record(params?.options) ?? {};
-    const instructions = mergeSubagentInstructions(typeof originalOptions.instructions === "string" ? originalOptions.instructions : undefined, false);
-    const transformed = { ...request, params: { ...params, options: { ...originalOptions, instructions } } };
-    return { line: JSON.stringify(transformed), parsed: transformed, providerSubagentsEnabled: enabled, commit };
+    const outbound = transformOutboundRequest(line, request, params, nextPolicy);
+    return {
+      line: outbound.line,
+      parsed: outbound.parsed,
+      providerSubagentsEnabled: nextPolicy.subagentsEnabled,
+      commit,
+    };
   }
-  function rememberAndTransformRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean } {
+
+  function rememberAndTransformRequest(
+    line: string,
+    parsed?: unknown,
+  ): { line: string; parsed: unknown; providerSubagentsEnabled: boolean; policyError?: PolicyRequestError } {
     const prepared = prepareRequest(line, parsed);
     prepared.commit();
-    return { line: prepared.line, parsed: prepared.parsed, providerSubagentsEnabled: prepared.providerSubagentsEnabled };
+    return {
+      line: prepared.line,
+      parsed: prepared.parsed,
+      providerSubagentsEnabled: prepared.providerSubagentsEnabled,
+      ...(prepared.policyError ? { policyError: prepared.policyError } : {}),
+    };
   }
+
   function isSubagentApprovalForDisabledThread(message: unknown): boolean {
-    const m = record(message), params = record(m?.params), payload = record(params?.payload), subject = record(payload?.subject);
-    const tool = typeof subject?.tool === "string" ? subject.tool.trim().toLowerCase() : "";
-    const native = tool ? ANTIGRAVITY_SUBAGENT_TOOLS.has(tool) :
-      isNativeSubagentTool(subject?.presentation?.title) || isNativeSubagentTool(subject?.presentation?.label?.pending);
-    return m?.jsonrpc === "2.0" && m.method === "interaction/request" && (typeof m.id === "string" || typeof m.id === "number") && typeof params?.threadId === "string" && isSubagentsDisabled(params.threadId) && payload?.kind === "approval" && subject?.kind === "tool_use" && native && Array.isArray(payload.availableDecisions);
+    const envelope = parseApprovalEnvelope(message);
+    if (!envelope) return false;
+    return isSubagentsDisabled(envelope.threadId) && isNativeSubagentSubject(envelope.subject);
   }
+
   function isBlockedSubagentApproval(message: unknown): boolean {
-    return isSubagentApprovalForDisabledThread(message) && record(record(record(message)?.params)?.payload)!.availableDecisions.includes("deny");
+    const envelope = parseApprovalEnvelope(message);
+    if (!envelope) return false;
+    return (
+      isSubagentsDisabled(envelope.threadId) &&
+      isNativeSubagentSubject(envelope.subject) &&
+      envelope.availableDecisions.includes("deny")
+    );
   }
+
+  function decideApproval(
+    message: unknown,
+    isSandboxEscape?: (payload: Record<string, unknown>, threadId: string) => boolean,
+  ): ApprovalDecision {
+    const envelope = parseApprovalEnvelope(message);
+    if (!envelope) return { kind: "forward" };
+    const policy = policies.get(envelope.threadId);
+    if (!policy) return { kind: "forward" };
+
+    if (!policy.subagentsEnabled && isNativeSubagentSubject(envelope.subject)) {
+      if (envelope.availableDecisions.includes("deny")) return { kind: "deny" };
+      if (policy.approvalMode.kind === "restricted-full") {
+        return { kind: "deny-error", message: SUBAGENTS_DISABLED_ERROR };
+      }
+      return { kind: "forward" };
+    }
+
+    switch (policy.approvalMode.kind) {
+      case "ask":
+        return { kind: "forward" };
+      case "auto-in-sandbox":
+        if (isSandboxEscape?.(envelope.payload, envelope.threadId)) return { kind: "forward" };
+        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+      case "auto-all":
+      case "restricted-full":
+        return allowDecisionForPayload(envelope.payload, envelope.subject, envelope.availableDecisions);
+      default: {
+        const _exhaustive: never = policy.approvalMode;
+        return _exhaustive;
+      }
+    }
+  }
+
+  function interceptSubagentApprovalMessage(message: unknown): boolean {
+    if (!options.replyToBridge) return false;
+    const envelope = parseApprovalEnvelope(message);
+    if (!envelope) return false;
+    const policy = policies.get(envelope.threadId);
+    if (!policy || policy.subagentsEnabled || !isNativeSubagentSubject(envelope.subject)) return false;
+    if (envelope.availableDecisions.includes("deny")) {
+      options.replyToBridge(
+        JSON.stringify({ jsonrpc: "2.0", id: envelope.id, result: { decision: "deny", grantedPermissions: null } }),
+      );
+      return true;
+    }
+    if (policy.approvalMode.kind === "restricted-full") {
+      options.replyToBridge(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: envelope.id,
+          error: { code: -32000, message: SUBAGENTS_DISABLED_ERROR },
+        }),
+      );
+      return true;
+    }
+    return false;
+  }
+
   function interceptSubagentApproval(line: string): boolean {
-    let message: any;
-    try { message = JSON.parse(line); } catch { return false; }
+    let message: unknown;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return false;
+    }
     return interceptSubagentApprovalMessage(message);
   }
-  function interceptSubagentApprovalMessage(message: any): boolean {
-    if (!isBlockedSubagentApproval(message) || !options.replyToBridge) return false;
-    options.replyToBridge(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision: "deny", grantedPermissions: null } }));
-    return true;
-  }
-  return { prepareRequest, rememberAndTransformRequest, snapshotThread, restoreThread, isSubagentsDisabled, isSubagentApprovalForDisabledThread, isBlockedSubagentApproval, interceptSubagentApproval, interceptSubagentApprovalMessage, clearThread,
-    onThreadStop, onThreadDiscard: clearThread, onSessionEnded: onThreadStop,
+
+  return {
+    prepareRequest,
+    rememberAndTransformRequest,
+    snapshotThread,
+    restoreThread,
+    getThreadPolicy,
+    isSubagentsDisabled,
+    usesRestrictedFullAccess,
+    isSubagentApprovalForDisabledThread,
+    isBlockedSubagentApproval,
+    decideApproval,
+    interceptSubagentApproval,
+    interceptSubagentApprovalMessage,
+    clearThread,
+    onThreadStop,
+    onThreadDiscard: clearThread,
+    onSessionEnded: onThreadStop,
     dispose() {
-      threads.clear();
+      policies.clear();
       releasedDisabledThreads.clear();
     },
   };
 }
 
-const defaultController = createSubagentController({ replyToBridge: line => queueMicrotask(() => experimental_acpProviderBridge.handleLine(line)) });
+const defaultController = createSubagentController({
+  replyToBridge: line => queueMicrotask(() => experimental_acpProviderBridge.handleLine(line)),
+});
 export const rememberSubagentSetting = defaultController.rememberAndTransformRequest;
 export const transformSubagentRequest = defaultController.rememberAndTransformRequest;
 export const isSubagentsDisabled = defaultController.isSubagentsDisabled;
+export const usesRestrictedFullAccess = defaultController.usesRestrictedFullAccess;
 export const isSubagentApprovalForDisabledThread = defaultController.isSubagentApprovalForDisabledThread;
 export const interceptSubagentApproval = defaultController.interceptSubagentApproval;
 export const interceptSubagentApprovalMessage = defaultController.interceptSubagentApprovalMessage;

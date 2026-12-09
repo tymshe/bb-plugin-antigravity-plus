@@ -289,6 +289,36 @@ test('a turn that ends on a transient 5xx notice fails as internal without touch
   assert.equal(tracker.trackedThreadCount(), 0);
 });
 
+test('item.textClose text supersedes streamed agentMessage chunks in both directions', () => {
+  const tracker = createQuotaLimitTracker({ now: () => 5_000 });
+  const close = { kind: 'item.textClose', key: { channel: 'assistant' }, channel: 'agentMessage' };
+  const boundary = { kind: 'turn.boundary', status: 'completed', claimIfIdle: true };
+
+  // Streamed quota notice superseded by normal assistant text on close must stay completed.
+  const supersededNotice = [
+    { kind: 'turn.open' },
+    { kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: NOTICE },
+    { ...close, text: 'Completed normally after retry.' },
+    boundary,
+  ];
+  assert.equal(
+    tracker.processDeltas('t-superseded', supersededNotice),
+    supersededNotice,
+    'final close text replacing a streamed quota notice must not fail the turn',
+  );
+
+  // Streamed normal chunk superseded by a quota notice on close must fail as rate-limit.
+  const closedWithNotice = tracker.processDeltas('t-close-notice', [
+    { kind: 'turn.open' },
+    { kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: 'partial' },
+    { ...close, text: NOTICE },
+    boundary,
+  ]);
+  assert.equal(closedWithNotice.at(-1).status, 'failed');
+  assert.equal(closedWithNotice.at(-2).errorInfo.category, 'rate-limit');
+  assert.equal(closedWithNotice.at(-3).rateLimits.status, 'blocked');
+});
+
 test('the host bridge fails agy quota turns and leaves quota prose alone', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
   const sessionUuid = '9a6a33d2-0afa-4caa-9e67-30de71f632d5';

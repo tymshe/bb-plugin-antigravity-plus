@@ -20,9 +20,16 @@ resumes, forks, changes accounts, or shuts down.
 
 ## Code ownership
 
-- `runtime-primitives.ts` owns atomic writes, locks, subprocess environment
-  sanitization, newline-only stream framing (`readNewlineLines`, preserving
-  `U+2028`/`U+2029`), and bounded collections. It imports only Node modules.
+- `runtime-primitives.ts` owns atomic writes, bounded regular-file reads
+  (`readBoundedRegularFile`, rejecting symlinks and FIFOs without blocking),
+  locks, subprocess environment sanitization, newline-only stream framing
+  (`readNewlineLines`, preserving `U+2028`/`U+2029`), and bounded collections.
+  It imports only Node modules.
+- `subagents.ts` owns the unified per-thread approval and subagent policy
+  state (`ApprovalMode` discriminated union including `restricted-full` for
+  Full access with `subagentsDisabled`), rejects queued `turn/steer` policy
+  changes so active turns keep their approval rules, and stays free of `fs`,
+  subprocesses, and `as any`.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
   admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
@@ -35,8 +42,9 @@ resumes, forks, changes accounts, or shuts down.
   drop `releasedThreads` before BB retries. The `ThreadLifecycle` registry
   handles teardown. The SDK pairs worker identity and reset when it opens a
   session, so the staged settings belong to that new worker.
-- `background-tasks.ts` preserves persisted records when a non-`ENOENT` read
-  error occurs on `background-tasks.json` instead of overwriting other hosts'
+- `background-tasks.ts` bounds `background-tasks.json` reads and writes to
+  1 MiB through `readBoundedRegularFile` and preserves oversized, non-regular,
+  or non-`ENOENT` unreadable state files instead of overwriting other hosts'
   tasks on flush or startup GC.
 - `dialect.ts` uses SDK types for items and presentations, exposes
   `systemPromptParams` for direct `session/new` system prompt delivery when
@@ -75,12 +83,12 @@ resumes, forks, changes accounts, or shuts down.
 
 | Rule | Enforced by | Level |
 | --- | --- | --- |
-| Auth metadata only and no subprocesses in auth or quota modules | Release gate and auth tests | Static and behavioral |
+| Auth metadata only and no subprocesses in auth, quota, or policy modules | Release gate and auth tests | Static and behavioral |
 | Browser-reachable `app.tsx` modules stay free of `node:*` and `/host`; startup never calls `providers.setEnabled` or duplicates RPC methods | Release gate and coexistence tests | Static and runtime |
 | Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 

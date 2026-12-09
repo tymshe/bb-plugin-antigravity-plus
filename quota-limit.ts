@@ -245,11 +245,14 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
         return undefined;
       case "item.textClose":
         if (delta.channel === "agentMessage") {
-          const state = threads.get(threadId);
-          if (typeof delta.text === "string" && !state?.streamOpen) {
-            stateFor(threadId).lastMessage = delta.text;
+          if (typeof delta.text === "string") {
+            const state = stateFor(threadId);
+            state.lastMessage = delta.text.slice(0, MAX_NOTICE_LENGTH + 1);
+            state.streamOpen = false;
+          } else {
+            const state = threads.get(threadId);
+            if (state) state.streamOpen = false;
           }
-          if (state) state.streamOpen = false;
         }
         return undefined;
       case "item.open":

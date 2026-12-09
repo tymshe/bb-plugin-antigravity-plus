@@ -46,8 +46,8 @@ test('approval is opt-in, isolated by thread and honors denied escalation', () =
   // - If 'deny' is available, interceptApproval intercepts to deny (returns true).
   // - If 'deny' is NOT available (only 'allow_once'), interceptApproval MUST NOT auto-approve (returns false).
   start('no-subagents', true, 'ask', { subagentsDisabled: true });
-  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'invoke_subagent'), { subagents })), false);
-  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'regular_tool'))), true);
+  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'invoke_subagent'), 99), { subagents }), false);
+  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'regular_tool'), 100)), true);
 });
 
 test('returns the JSON-RPC decision for one-time and session approvals', () => {
@@ -108,12 +108,52 @@ test('promptOnSandboxEscape surfaces sandbox escape prompts even when autoApprov
     assert.equal(interceptApproval(request('guarded', relativeFile)), expected, writeScope);
   }
 
-  // turn/steer updates approval policy mid-thread
+  // Queued turn/steer must NOT mutate the active turn's approval policy mid-turn;
+  // only the next turn/start applies changed approval settings.
   rememberApprovalSetting({
     method: 'turn/steer',
     params: { threadId: 'guarded', options: options(false, 'ask', { promptOnSandboxEscape: true }) },
   });
+  assert.equal(interceptApproval(request('guarded', ordinary)), true);
+  rememberApprovalSetting({
+    method: 'turn/start',
+    params: { threadId: 'guarded', options: options(false, 'ask', { promptOnSandboxEscape: true }) },
+  });
   assert.equal(interceptApproval(request('guarded', ordinary)), false);
+});
+
+test('restricted-full mode auto-approves sandbox escapes and denies subagents even without a deny option', () => {
+  const replies = [];
+  const reply = line => replies.push(JSON.parse(line));
+  rememberApprovalSetting({
+    method: 'thread/start',
+    params: {
+      threadId: 'full-restricted',
+      cwd: process.cwd(),
+      instructionMode: 'append',
+      options: {
+        permissionMode: 'full',
+        permissionScope: 'unrestricted',
+        approvalReviewer: 'user',
+        permissionEscalation: 'ask',
+        providerOptions: { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: true },
+      },
+    },
+  });
+  const outsideFile = {
+    kind: 'approval',
+    subject: { kind: 'file_change', itemId: 'outside-edit', writeScope: '/etc/hosts', sessionGrant: null },
+    reason: 'Write outside sandbox',
+    availableDecisions: ['allow_once', 'deny'],
+  };
+  assert.equal(interceptApproval(request('full-restricted', outsideFile, 21), { reply }), true);
+  assert.equal(interceptApproval(request('full-restricted', approval('tool_use', ['allow_once', 'deny'], 'invoke_subagent'), 22), { reply }), true);
+  assert.equal(interceptApproval(request('full-restricted', approval('tool_use', ['allow_once'], 'invoke_subagent'), 23), { reply }), true);
+  assert.deepEqual(replies, [
+    { jsonrpc: '2.0', id: 21, result: { decision: 'allow_once', grantedPermissions: null } },
+    { jsonrpc: '2.0', id: 22, result: { decision: 'deny', grantedPermissions: null } },
+    { jsonrpc: '2.0', id: 23, error: { code: -32000, message: 'Native subagents are disabled for this thread.' } },
+  ]);
 });
 
 

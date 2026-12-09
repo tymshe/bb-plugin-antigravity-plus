@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, lutimesSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { atomicWriteFile, BoundedMap, BoundedSet, readNewlineLines, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
+import { atomicWriteFile, BoundedMap, BoundedSet, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-runtime-'));
@@ -133,4 +134,27 @@ test('readNewlineLines splits strictly on LF/CRLF, preserves U+2028/U+2029 acros
   truncated.end();
   await truncatedEnded;
   assert.deepEqual(truncatedLines, ['\ufffd']);
+});
+
+test('readBoundedRegularFile bounds size and rejects symlinks, directories, and FIFOs without hanging', t => {
+  const dir = tempDir(t);
+  const file = join(dir, 'ok.txt');
+  writeFileSync(file, 'hello');
+  assert.deepEqual(readBoundedRegularFile(file, 5), { ok: true, content: 'hello' });
+  assert.deepEqual(readBoundedRegularFile(file, 4), { ok: false, reason: 'too-large' });
+  assert.deepEqual(readBoundedRegularFile(join(dir, 'absent.txt'), 10), { ok: false, reason: 'missing' });
+  const sub = join(dir, 'subdir');
+  mkdirSync(sub);
+  assert.deepEqual(readBoundedRegularFile(sub, 10), { ok: false, reason: 'not-regular-file' });
+  assert.throws(() => readBoundedRegularFile(file, -1), RangeError);
+
+  if (process.platform !== 'win32') {
+    const link = join(dir, 'link.txt');
+    symlinkSync(file, link);
+    assert.deepEqual(readBoundedRegularFile(link, 10), { ok: false, reason: 'not-regular-file' });
+
+    const fifo = join(dir, 'state.fifo');
+    execFileSync('mkfifo', [fifo]);
+    assert.deepEqual(readBoundedRegularFile(fifo, 1024), { ok: false, reason: 'not-regular-file' });
+  }
 });

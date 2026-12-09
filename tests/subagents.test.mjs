@@ -91,3 +91,92 @@ test('an MCP tool named in the approval keeps its own policy despite a matching 
     kind: 'tool_use', tool: '', presentation,
   }))), true);
 });
+
+test('Full access with subagentsDisabled downgrades bridge options, preserves rewrite on matching steer, and rejects changed steer', () => {
+  const replies = [];
+  const c = createSubagentController({ replyToBridge: line => replies.push(JSON.parse(line)) });
+  const fullStart = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'thread/start',
+    params: {
+      threadId: 'full-t',
+      cwd: process.cwd(),
+      instructionMode: 'append',
+      options: {
+        permissionMode: 'full',
+        permissionScope: 'unrestricted',
+        approvalReviewer: 'user',
+        permissionEscalation: 'ask',
+        providerOptions: { subagentsDisabled: true },
+      },
+    },
+  });
+  const started = c.rememberAndTransformRequest(fullStart);
+  assert.equal(started.providerSubagentsEnabled, false);
+  assert.equal(c.usesRestrictedFullAccess('full-t'), true);
+  assert.equal(started.parsed.params.options.permissionMode, 'accept-edits');
+  assert.equal(started.parsed.params.options.permissionScope, 'workspace');
+  assert.equal(started.parsed.params.options.permissionEscalation, 'ask');
+  assert.match(started.parsed.params.options.instructions, /Native Antigravity subagent tools/);
+
+  // Without a deny decision, restricted-full returns a JSON-RPC error instead of falling through.
+  assert.equal(c.interceptSubagentApproval(JSON.stringify(approval('full-t', { kind: 'tool_use', tool: 'invoke_subagent' }, ['allow_once']))), true);
+  assert.deepEqual(replies, [{ jsonrpc: '2.0', id: 7, error: { code: -32000, message: 'Native subagents are disabled for this thread.' } }]);
+
+  // Matching turn/steer keeps the bridge downgrade without error.
+  const matchingSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'turn/steer',
+    params: {
+      threadId: 'full-t',
+      options: {
+        permissionMode: 'full',
+        permissionEscalation: 'ask',
+        providerOptions: { subagentsDisabled: true },
+      },
+    },
+  }));
+  assert.equal(matchingSteer.policyError, undefined);
+  assert.equal(matchingSteer.parsed.params.options.permissionMode, 'accept-edits');
+
+  // Steer that re-enables subagents or changes permissionMode is rejected and leaves active policy intact.
+  const changedSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'turn/steer',
+    params: {
+      threadId: 'full-t',
+      options: {
+        permissionMode: 'full',
+        permissionEscalation: 'ask',
+        providerOptions: { subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.deepEqual(changedSteer.policyError, {
+    id: 3,
+    message: 'Permission or subagent settings changed. Wait for the current turn to finish, then send this input as a new turn.',
+  });
+  changedSteer.commit();
+  assert.equal(c.isSubagentsDisabled('full-t'), true);
+  assert.equal(c.usesRestrictedFullAccess('full-t'), true);
+
+  // thread/fork with Full access and subagentsDisabled also applies restricted-full to the child thread.
+  const forked = c.rememberAndTransformRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'thread/fork',
+    params: {
+      threadId: 'child-t',
+      options: {
+        permissionMode: 'full',
+        permissionEscalation: 'ask',
+        providerOptions: { subagentsDisabled: true },
+      },
+    },
+  }));
+  assert.equal(c.usesRestrictedFullAccess('child-t'), true);
+  assert.equal(forked.parsed.params.options.permissionMode, 'accept-edits');
+});

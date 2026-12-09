@@ -1,6 +1,6 @@
 import { experimental_acpLaunchSpecSchema, experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import { experimental_defineHostEntry, experimental_filterResolvedNativeRoots, experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";
-import { threadStartParamsSchema, threadResumeParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
+import { threadStartParamsSchema, threadResumeParamsSchema, threadForkParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createAutoCompactionTracker } from "./auto-compaction.ts";
 import { createBackgroundTaskTracker, defaultBackgroundTaskStatePath } from "./background-tasks.ts";
 import { ANTIGRAVITY_ACP_DIALECT_ID, applyThreadCommandDescriptionMessage, onToolUpdate, registerAntigravityAcpDialect } from "./dialect.ts";
@@ -213,8 +213,6 @@ let stdoutFilterInstalled = false;
 const hostFile = fileURLToPath(import.meta.url);
 let proxyStateDir: string | undefined;
 let proxyHostCacheDir: string | undefined;
-const autoApproveThreads = new Map<string, boolean>();
-const promptOnSandboxEscapeThreads = new Map<string, boolean>();
 const commandDescriptionsThreads = new Map<string, boolean>();
 const nativeAutoOffered = new Set<string>();
 const nativeAutoWarned = new Set<string>();
@@ -255,7 +253,7 @@ function warnIfNativeAutoUnavailable(request: any): void {
   })}\n`);
 }
 
-export function rememberApprovalSetting(request: any) {
+function rememberHostThreadMetadata(request: any) {
   const method = request?.method;
   const params = request?.params;
   if (!params || typeof params !== "object" || typeof params.threadId !== "string") return;
@@ -270,11 +268,12 @@ export function rememberApprovalSetting(request: any) {
 
   const schema = method === "thread/start" ? threadStartParamsSchema
     : method === "thread/resume" ? threadResumeParamsSchema
+    : method === "thread/fork" ? threadForkParamsSchema
     : method === "turn/start" ? turnStartParamsSchema : null;
   const parsed = schema?.safeParse(params);
   const options = parsed?.success
     ? parsed.data.options
-    : (schema || method === "turn/steer" || method === "thread/fork") &&
+    : (schema || method === "turn/steer") &&
       params.options && typeof params.options === "object" && !Array.isArray(params.options)
       ? params.options
       : null;
@@ -284,20 +283,12 @@ export function rememberApprovalSetting(request: any) {
     if (typeof providerOptions?.commandDescriptionsEnabled === "boolean") {
       commandDescriptionsThreads.set(params.threadId, providerOptions.commandDescriptionsEnabled);
     }
-    if (providerOptions && typeof providerOptions === "object") {
-      promptOnSandboxEscapeThreads.set(params.threadId, providerOptions.promptOnSandboxEscape !== false);
-    }
-    if (options.permissionMode === "auto") {
-      autoApproveThreads.delete(params.threadId);
-    } else if (typeof options.permissionMode === "string" && typeof options.permissionEscalation === "string") {
-      autoApproveThreads.set(
-        params.threadId,
-        providerOptions?.autoApprove === true &&
-          options.permissionMode === "accept-edits" &&
-          options.permissionEscalation === "ask",
-      );
-    }
   }
+}
+
+export function rememberApprovalSetting(request: any) {
+  subagentController.rememberAndTransformRequest("", request);
+  rememberHostThreadMetadata(request);
 }
 
 function applyAntigravityDefaults(line: string, parsed: unknown): { line: string; parsed: unknown } {
@@ -384,28 +375,24 @@ function interceptApprovalMessage(
   reply = replyToAcpBridge,
 ): boolean {
   if (message?.method !== "interaction/request") return false;
-  if (subagents.interceptSubagentApprovalMessage(message)) return true;
-  if (subagents.isSubagentApprovalForDisabledThread(message)) return false;
-  const threadId = message?.params?.threadId;
-  if (message?.jsonrpc !== "2.0" || message.method !== "interaction/request" ||
-      (typeof message.id !== "string" && typeof message.id !== "number") ||
-      !autoApproveThreads.get(threadId)) return false;
-  const payload = message.params?.payload;
-  if (promptOnSandboxEscapeThreads.get(threadId) !== false && isSandboxEscapeApproval(payload, threadId)) return false;
-  if (payload?.kind !== "approval" || typeof payload.subject?.itemId !== "string" ||
-      !["command", "file_change", "tool_use"].includes(payload.subject.kind) ||
-      !(payload.reason === null || typeof payload.reason === "string") ||
-      !Array.isArray(payload.availableDecisions) ||
-      !payload.availableDecisions.every((value: unknown) => ["allow_once", "allow_for_session", "deny"].includes(value as string))) return false;
-  const subject = payload.subject;
-  if (subject.kind === "command" && (typeof subject.command !== "string" || !Array.isArray(subject.actions) || !(subject.cwd === null || typeof subject.cwd === "string") || subject.sessionGrant !== null)) return false;
-  if (subject.kind === "file_change" && (!(subject.writeScope === null || typeof subject.writeScope === "string") || subject.sessionGrant !== null)) return false;
-  if (subject.kind === "tool_use" && (typeof subject.tool !== "string" || typeof subject.presentation?.icon?.glyph !== "string" || typeof subject.presentation?.label?.pending !== "string" || typeof subject.presentation?.label?.completed !== "string")) return false;
-  const decisions = payload.availableDecisions;
-  const decision = decisions.includes("allow_once") ? "allow_once" : decisions.includes("allow_for_session") ? "allow_for_session" : null;
-  if (!decision) return false;
-  reply(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision, grantedPermissions: null } }));
-  return true;
+  const decision = subagents.decideApproval(message, isSandboxEscapeApproval);
+  switch (decision.kind) {
+    case "forward":
+      return false;
+    case "deny":
+      reply(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision: "deny", grantedPermissions: null } }));
+      return true;
+    case "deny-error":
+      reply(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: decision.message } }));
+      return true;
+    case "allow":
+      reply(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision: decision.decision, grantedPermissions: null } }));
+      return true;
+    default: {
+      const _exhaustive: never = decision;
+      return _exhaustive;
+    }
+  }
 }
 
 const assistantTextClose = {
@@ -509,7 +496,7 @@ interface ThreadLifecycle {
 }
 
 const hostThreadCollections = [
-  autoApproveThreads, promptOnSandboxEscapeThreads, commandDescriptionsThreads,
+  commandDescriptionsThreads,
   sandboxEscapeByThread, threadCwds, openAssistantStreams, nativeAutoOffered, nativeAutoWarned,
 ];
 function clearHostThread(threadId: string): void {
@@ -646,10 +633,6 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
 function snapshotThreadPolicy(threadId: string) {
   return {
     threadId,
-    hadAutoApprove: autoApproveThreads.has(threadId),
-    autoApprove: autoApproveThreads.get(threadId),
-    hadPromptOnSandboxEscape: promptOnSandboxEscapeThreads.has(threadId),
-    promptOnSandboxEscape: promptOnSandboxEscapeThreads.get(threadId),
     hadCommandDescriptions: commandDescriptionsThreads.has(threadId),
     commandDescriptions: commandDescriptionsThreads.get(threadId),
     hadCwd: threadCwds.has(threadId),
@@ -662,13 +645,6 @@ function snapshotThreadPolicy(threadId: string) {
 
 function restoreThreadPolicy(snapshot: ReturnType<typeof snapshotThreadPolicy>): void {
   const { threadId } = snapshot;
-  if (snapshot.hadAutoApprove && snapshot.autoApprove !== undefined) autoApproveThreads.set(threadId, snapshot.autoApprove);
-  else autoApproveThreads.delete(threadId);
-  if (snapshot.hadPromptOnSandboxEscape && snapshot.promptOnSandboxEscape !== undefined) {
-    promptOnSandboxEscapeThreads.set(threadId, snapshot.promptOnSandboxEscape);
-  } else {
-    promptOnSandboxEscapeThreads.delete(threadId);
-  }
   if (snapshot.hadCommandDescriptions && snapshot.commandDescriptions !== undefined) {
     commandDescriptionsThreads.set(threadId, snapshot.commandDescriptions);
   } else {
@@ -729,6 +705,10 @@ export const experimental_providerBridge = {
       // Phase 2: pure enrichment. Policy maps stay untouched until the request is accepted.
       const defaults = applyAntigravityDefaults(line, parsed);
       const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed);
+      if (preparedSubagent.policyError) {
+        profile.rollbackPending(preparedSubagent.policyError.id);
+        return writeRequestError(preparedSubagent.policyError);
+      }
       const enriched = preparedSubagent.parsed;
       const maintenanceRequest = parseMaintenanceRequest(enriched);
       if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
@@ -744,7 +724,7 @@ export const experimental_providerBridge = {
       }
       policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
       preparedSubagent.commit();
-      rememberApprovalSetting(enriched);
+      rememberHostThreadMetadata(defaults.parsed);
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
         enriched,

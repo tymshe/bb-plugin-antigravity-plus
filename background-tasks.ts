@@ -1,6 +1,6 @@
-import { openSync, closeSync, fstatSync, readSync, statSync, readFileSync } from 'node:fs';
+import { openSync, closeSync, fstatSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, defaultPluginDataDir, withFileLock } from './runtime-primitives.ts';
+import { atomicWriteFile, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from './runtime-primitives.ts';
 import { StringDecoder } from 'node:string_decoder';
 import {
   commandOutputText, extractEventOutputText, inferAntigravityToolName, isValidBackgroundTaskId, normalizeFileUri, parseAntigravityCommandOutput,
@@ -122,22 +122,22 @@ export function defaultBackgroundTaskStatePath(): string {
   return join(defaultPluginDataDir(), 'background-tasks.json');
 }
 
-/** Loads and validates the state file. Missing or corrupt files degrade to an empty list. */
+const MAX_TASK_STATE_BYTES = 1024 * 1024;
+const EMPTY_TASK_STATE_BYTES = Buffer.byteLength('{"version":1,"tasks":[]}\n', 'utf8');
+
+/** Loads and validates the state file. Missing or corrupt files degrade to an empty list; oversized or unreadable files fail closed so callers preserve disk state. */
 function readTaskState(path: string, maxAgeMs: number): {
   records: PersistedBackgroundTask[];
   pruned: boolean;
   readFailed: boolean;
 } {
   const empty = { records: [], pruned: false, readFailed: false };
-  let raw: string;
-  try {
-    raw = readFileSync(path, 'utf8');
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return empty;
-    return { records: [], pruned: false, readFailed: true };
+  const read = readBoundedRegularFile(path, MAX_TASK_STATE_BYTES);
+  if (!read.ok) {
+    return read.reason === 'missing' ? empty : { records: [], pruned: false, readFailed: true };
   }
   let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { return empty; }
+  try { parsed = JSON.parse(read.content); } catch { return empty; }
   if (!parsed || typeof parsed !== 'object') return empty;
   const file = parsed as { version?: unknown; tasks?: unknown };
   if (file.version !== 1 || !Array.isArray(file.tasks)) return empty;
@@ -178,13 +178,44 @@ export function withTaskStateLock(path: string, fn: () => boolean): boolean {
 
 function writeTaskState(path: string, tasks: PersistedBackgroundTask[]): boolean {
   try {
-    atomicWriteFile(path, `${JSON.stringify({ version: 1, tasks } satisfies PersistedBackgroundTaskStateFile)}\n`);
+    const raw = `${JSON.stringify({ version: 1, tasks } satisfies PersistedBackgroundTaskStateFile)}\n`;
+    if (Buffer.byteLength(raw, 'utf8') > MAX_TASK_STATE_BYTES) return false;
+    atomicWriteFile(path, raw);
     return true;
   } catch {
     // Best effort: persistence trouble (missing dir permissions, full disk, ...) must never
     // crash the plugin host. Keep pending changes for the next save.
     return false;
   }
+}
+
+function fitTaskStateToByteBudget(
+  persisted: ReadonlyMap<string, PersistedBackgroundTask>,
+  merged: ReadonlyMap<string, PersistedBackgroundTask>,
+  keyOf: (record: PersistedBackgroundTask) => string,
+): { tasks: PersistedBackgroundTask[]; deferred: Set<PersistedBackgroundTask> } {
+  const sortRecords = (items: PersistedBackgroundTask[]) =>
+    items.sort((a, b) => (a.threadId === b.threadId ? a.taskId.localeCompare(b.taskId) : a.threadId.localeCompare(b.threadId)));
+  const all = sortRecords([...merged.values()]);
+  const fullBytes = Buffer.byteLength(`${JSON.stringify({ version: 1, tasks: all } satisfies PersistedBackgroundTaskStateFile)}\n`, 'utf8');
+  if (fullBytes <= MAX_TASK_STATE_BYTES) return { tasks: all, deferred: new Set() };
+
+  // Prioritize surviving on-disk records so removals always shrink state cleanly within 1 MiB.
+  const retained = sortRecords([...merged.values()].filter(record => persisted.get(keyOf(record)) === record));
+  const deferred = new Set<PersistedBackgroundTask>();
+  let used = Buffer.byteLength(`${JSON.stringify({ version: 1, tasks: retained } satisfies PersistedBackgroundTaskStateFile)}\n`, 'utf8');
+  for (const record of all) {
+    if (persisted.get(keyOf(record)) === record) continue;
+    const recordBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
+    const addedBytes = recordBytes + (retained.length > 0 ? 1 : 0);
+    if (used + addedBytes > MAX_TASK_STATE_BYTES) {
+      if (EMPTY_TASK_STATE_BYTES + recordBytes <= MAX_TASK_STATE_BYTES) deferred.add(record);
+      continue;
+    }
+    retained.push(record);
+    used += addedBytes;
+  }
+  return { tasks: sortRecords(retained), deferred };
 }
 
 export function createBackgroundTaskTracker(options: {
@@ -287,10 +318,12 @@ export function createBackgroundTaskTracker(options: {
   }
   function flushPendingWrites() {
     if (!persistPath || !pendingWrites.size) return;
+    let deferred: Set<PersistedBackgroundTask> | undefined;
     const saved = withTaskStateLock(persistPath, () => {
       const current = readTaskState(persistPath, maxAge);
       if (current.readFailed) return false;
-      const records = new Map(current.records.map(record => [recordKey(record), record]));
+      const persisted = new Map(current.records.map(record => [recordKey(record), record]));
+      const records = new Map(persisted);
       for (const change of pendingWrites.values()) {
         const key = recordKey(change.record);
         const existing = records.get(key);
@@ -311,12 +344,20 @@ export function createBackgroundTaskTracker(options: {
           records.set(key, change.record);
         }
       }
-      const sorted = [...records.values()].sort((a, b) =>
-        a.threadId === b.threadId ? a.taskId.localeCompare(b.taskId) : a.threadId.localeCompare(b.threadId),
-      );
-      return writeTaskState(persistPath, sorted);
+      const fitted = fitTaskStateToByteBudget(persisted, records, recordKey);
+      if (!writeTaskState(persistPath, fitted.tasks)) return false;
+      deferred = fitted.deferred;
+      return true;
     });
-    if (saved) pendingWrites.clear();
+    if (saved) {
+      if (!deferred?.size) {
+        pendingWrites.clear();
+      } else {
+        for (const [key, change] of pendingWrites) {
+          if (!deferred.has(change.record)) pendingWrites.delete(key);
+        }
+      }
+    }
   }
   /**
    * Restart reconciliation: `clearThread`-shaped `interrupted` closes for persisted tasks of a
