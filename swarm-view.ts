@@ -1025,21 +1025,37 @@ export function computeSwarmWaterfall(
   };
 }
 
-/** Extracts a compact 1-word model family hint (e.g. `opus`, `neon`, `hydrogen`) for mixed-model swarms. */
-export function shortModelFamilyHint(model: string | null): string | null {
+/**
+ * Formats a compact model + reasoning effort label (e.g. `neon · xhigh`, `opus · high`)
+ * for single-line Swarm tree rows, omitting effort when none is present.
+ */
+export function shortModelWithEffort(model: string | null): string | null {
   const short = shortModelName(model);
   if (!short) return null;
-  const base = short.split(" · ")[0]?.trim() ?? "";
-  if (!base) return null;
-  const lower = base.toLowerCase();
-  if (lower.startsWith("opus")) return "opus";
-  if (lower.startsWith("sonnet")) return "sonnet";
-  if (lower.startsWith("haiku")) return "haiku";
-  if (lower.startsWith("orch")) return "orch";
-  const gptMatch = /^(gpt-[\d.]+)/i.exec(base);
-  if (gptMatch?.[1]) return gptMatch[1].toLowerCase();
-  const firstToken = base.split("-")[0]?.trim() ?? base;
-  return firstToken.length > 0 ? firstToken.toLowerCase() : null;
+  const parts = short.split(" · ");
+  const rawBase = parts[0]?.trim() ?? "";
+  const effort = parts[1]?.trim() ?? null;
+  if (!rawBase) return null;
+
+  const lower = rawBase.toLowerCase();
+  let family: string;
+  if (lower.startsWith("opus")) family = "opus";
+  else if (lower.startsWith("sonnet")) family = "sonnet";
+  else if (lower.startsWith("haiku")) family = "haiku";
+  else if (lower.startsWith("gpt-oss")) family = "gpt-oss";
+  else if (/^gpt-[\d.]+/i.test(rawBase)) family = /^gpt-[\d.]+/i.exec(rawBase)![0].toLowerCase();
+  else if (lower.startsWith("orch-")) family = lower;
+  else if (lower === "orch") family = "orch";
+  else family = (rawBase.split("-")[0]?.trim() ?? rawBase).toLowerCase();
+
+  return effort ? `${family} · ${effort}` : family;
+}
+
+/** Extracts a compact 1-word model family hint (e.g. `opus`, `neon`, `hydrogen`) for mixed-model swarms. */
+export function shortModelFamilyHint(model: string | null): string | null {
+  const withEffort = shortModelWithEffort(model);
+  if (!withEffort) return null;
+  return withEffort.split(" · ")[0]?.trim() || null;
 }
 
 export interface SwarmTreeWorkerNode {
@@ -1049,6 +1065,7 @@ export interface SwarmTreeWorkerNode {
   completedWithDone: boolean;
   postCount: number;
   modelHint: string | null;
+  modelLabel: string | null;
   planTaskNote: string | null;
   doneSummary: string | null;
   bars: SwarmWaterfallBar[];
@@ -1070,6 +1087,7 @@ export interface SwarmTreeBranch {
 
 export interface SwarmTreeModel {
   coordinator: SwarmMember | null;
+  coordinatorModelLabel: string | null;
   branches: SwarmTreeBranch[];
   directWorkers: SwarmTreeWorkerNode[];
   archivedWorkers: SwarmTreeWorkerNode[];
@@ -1235,6 +1253,7 @@ export function buildSwarmTreeModel(input: {
       completedWithDone,
       postCount: postCounts.get(lower) ?? 0,
       modelHint: member ? shortModelFamilyHint(member.model) : null,
+      modelLabel: member ? shortModelWithEffort(member.model) : null,
       planTaskNote: planTasksByLower.get(lower) ?? null,
       doneSummary,
       bars,
@@ -1418,6 +1437,7 @@ export function buildSwarmTreeModel(input: {
 
   return {
     coordinator,
+    coordinatorModelLabel: coordinator ? shortModelWithEffort(coordinator.model) : null,
     branches,
     directWorkers,
     archivedWorkers,

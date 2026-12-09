@@ -1000,7 +1000,6 @@ function SwarmTreeWorkerRow({
   worker: node,
   isLast,
   hasWaterfall,
-  hasMixedModels,
   selectedAgent,
   dimmed,
   onSelectAgent,
@@ -1008,7 +1007,6 @@ function SwarmTreeWorkerRow({
   worker: SwarmTreeWorkerNode;
   isLast: boolean;
   hasWaterfall: boolean;
-  hasMixedModels: boolean;
   selectedAgent: string | null;
   dimmed: boolean;
   onSelectAgent: (agent: string | null) => void;
@@ -1084,9 +1082,9 @@ function SwarmTreeWorkerRow({
                 {node.postCount} posts
               </span>
             )}
-            {hasMixedModels && node.modelHint && (
-              <span className="hidden shrink-0 text-[9.5px] text-muted-foreground/65 @[500px]:inline">
-                {node.modelHint}
+            {node.modelLabel && (
+              <span className="hidden shrink-0 text-[9.5px] text-muted-foreground/75 @[460px]:inline">
+                {node.modelLabel}
               </span>
             )}
             <span className="min-w-1 flex-1" />
@@ -1148,7 +1146,6 @@ function SwarmTreeWorkerRow({
               worker={child}
               isLast={idx === node.children.length - 1}
               hasWaterfall={hasWaterfall}
-              hasMixedModels={hasMixedModels}
               selectedAgent={selectedAgent}
               dimmed={dimmed && selectedAgent !== child.name}
               onSelectAgent={onSelectAgent}
@@ -1359,11 +1356,14 @@ function SwarmTreeOverview({
                       {coord.lastError ?? coord.activity ?? coordStatusLabel}
                     </span>
                   </div>
-                  {coordSteps && (
-                    <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground">
-                      {coordSteps} st
-                    </span>
-                  )}
+                  <div className="flex shrink-0 items-center gap-2 text-[9.5px] text-muted-foreground">
+                    {tree.coordinatorModelLabel && (
+                      <span className="hidden text-muted-foreground/75 @[420px]:inline">
+                        {tree.coordinatorModelLabel}
+                      </span>
+                    )}
+                    {coordSteps && <span className="font-mono">{coordSteps} st</span>}
+                  </div>
                 </button>
               )}
 
@@ -1450,7 +1450,6 @@ function SwarmTreeOverview({
                               worker={worker}
                               isLast={wIdx === branch.workers.length - 1}
                               hasWaterfall={hasWaterfall}
-                              hasMixedModels={tree.hasMixedModels}
                               selectedAgent={selectedAgent}
                               dimmed={
                                 (selectedBranchId !== null && !isSelectedBranch) ||
@@ -1472,7 +1471,6 @@ function SwarmTreeOverview({
                     worker={worker}
                     isLast={idx === tree.directWorkers.length - 1 && !hasArchiveBranch}
                     hasWaterfall={hasWaterfall}
-                    hasMixedModels={tree.hasMixedModels}
                     selectedAgent={selectedAgent}
                     dimmed={selectedAgent !== null && selectedAgent !== worker.name}
                     onSelectAgent={onSelectAgent}
@@ -1502,7 +1500,6 @@ function SwarmTreeOverview({
                             worker={worker}
                             isLast={idx === tree.archivedWorkers.length - 1}
                             hasWaterfall={hasWaterfall}
-                            hasMixedModels={tree.hasMixedModels}
                             selectedAgent={selectedAgent}
                             dimmed={selectedAgent !== null && selectedAgent !== worker.name}
                             onSelectAgent={onSelectAgent}

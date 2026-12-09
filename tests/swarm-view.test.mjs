@@ -29,6 +29,7 @@ import {
   resolveSwarmMemberState,
   shortModelFamilyHint,
   shortModelName,
+  shortModelWithEffort,
   sortSwarmWorkersByPriority,
   stripLeadingDoneTag,
   stripLeadingTargetMention,
@@ -602,6 +603,14 @@ test("computeSwarmWaterfall models parallel Wave 1, follow-up ticks, Wave 2, liv
 });
 
 test("shortModelFamilyHint and buildSwarmTreeModel unify plan branches, mixed models, wave bars, helper nesting, and archive", () => {
+  assert.equal(shortModelWithEffort("gemini-4-neon-xhigh"), "neon · xhigh");
+  assert.equal(shortModelWithEffort("gemini-4-hydrogen-xhigh"), "hydrogen · xhigh");
+  assert.equal(shortModelWithEffort("claude-opus-5-5-high"), "opus · high");
+  assert.equal(shortModelWithEffort("claude-sonnet-5-5"), "sonnet");
+  assert.equal(shortModelWithEffort("gpt-oss-120b-medium"), "gpt-oss · medium");
+  assert.equal(shortModelWithEffort("gpt-5.2-codex-high"), "gpt-5.2 · high");
+  assert.equal(shortModelWithEffort(null), null);
+
   assert.equal(shortModelFamilyHint("gemini-4-neon-xhigh"), "neon");
   assert.equal(shortModelFamilyHint("gemini-4-hydrogen-xhigh"), "hydrogen");
   assert.equal(shortModelFamilyHint("claude-opus-5-5-high"), "opus");
@@ -647,6 +656,7 @@ test("shortModelFamilyHint and buildSwarmTreeModel unify plan branches, mixed mo
   });
 
   assert.equal(tree.coordinator?.name, "coordinator");
+  assert.equal(tree.coordinatorModelLabel, "neon · xhigh");
   assert.equal(tree.hasMixedModels, true);
   assert.equal(tree.hasAnyBranchGoal, true);
   assert.equal(tree.branches.length, 2);
@@ -659,13 +669,15 @@ test("shortModelFamilyHint and buildSwarmTreeModel unify plan branches, mixed mo
   assert.deepEqual(tree.branches[0].workers.map((w) => w.name), ["ui-ux-auditor", "core-runtime-auditor"]);
   assert.equal(tree.branches[0].workers[0].completedWithDone, true);
   assert.equal(tree.branches[0].workers[0].modelHint, "neon");
+  assert.equal(tree.branches[0].workers[0].modelLabel, "neon · xhigh");
   assert.equal(tree.branches[0].workers[1].postCount, 2);
   assert.equal(tree.branches[0].workers[1].bars[0].ticks.length, 1);
 
-  // Wave 2 live worker shows active state and model hint `opus`.
+  // Wave 2 live worker shows active state and model+effort label `opus · high`.
   assert.equal(tree.branches[1].workers[0].name, "opus-reviewer");
   assert.equal(tree.branches[1].workers[0].displayState, "working");
   assert.equal(tree.branches[1].workers[0].modelHint, "opus");
+  assert.equal(tree.branches[1].workers[0].modelLabel, "opus · high");
   assert.equal(tree.branches[1].workers[0].bars[0].isLive, true);
 
   // Unplanned killed scout folds into archivedWorkers while Wave 2 is live.

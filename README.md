@@ -59,8 +59,8 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Live Swarm board tab and composer pill in BB"></a>
-      <br><sub><strong>Live <code>/swarm</code> board and pill</strong></sub>
+      <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Unified Swarm tree with models, reasoning levels, inline wave timing, single-header Tasks cards, and composer pill in BB"></a>
+      <br><sub><strong>Live <code>/swarm</code> tree, wave timing, and pill</strong></sub>
     </td>
     <td align="center" width="50%">
       <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings and built-in coexistence toggle in BB"></a>
@@ -81,7 +81,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | **Automatic quota and 5xx retries** | ❌ Turns stop on quota limits or 5xx errors | ✅ Auto-resumes after quota resets and retries transient 5xx outages via Provider Retry |
 | **Auto mode, `/plan`, and `ask_question`** | ❌ Accept edits and Full only | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
 | **Live checklists and plan cards** | ❌ Raw JSON `update_steps` tool cards | ✅ Native collapsible checklist above the composer and readable plan-mode cards |
-| **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** panel tab, composer pill, and readable swarm cards |
+| **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** branching tree (models, reasoning, live activity, wave timing, **Tasks** / **Feed**, screenshots), composer pill, and noise-filtered coordinator timeline |
 | **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
 | **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
 | **BB `bb-bridge` tools** | ⚠️ Prompts on `bb-bridge` calls in Accept edits and on `agy 1.5.26+` lazy `call_mcp_tool` calls | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (eager and `agy 1.5.26+` lazy `call_mcp_tool`) |
@@ -105,7 +105,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, Antigravity Provider + renders it natively:
 
-- **Swarm side-panel tab.** Appears automatically when a swarm starts (`autoOpenSwarmBoard`, on by default) and can be toggled anytime from the composer pill, composer `+` menu (**Antigravity: Open Swarm Board**), or Command Palette (**Antigravity: Toggle Swarm Board**). Shows the swarm title, plain-language status counts, goal progress, and a unified branching **Swarm Tree** linking `@coordinator`, `plan.json` or `view.json` workstream branches, compact 1-line worker rows (plus nested worker-spawned helpers), live tool/error sub-lines, mixed-model hints, multi-post badges, `Archive (+N)` folding for older unplanned killed workers, and aligned inline wave timing bars with follow-up reply ticks. Below the tree sit a **Tasks** / **Feed** switcher with single-header ticket cards, collapsed-by-default briefs and replies, explicit `@sender -> @recipient` routing, `All` / `Active` / `Done` filters, `Expand all` / `Collapse all`, adaptive polling, and a **Timeline** view with BB's lightbox carousel for board `Screenshot:` posts.
+- **Swarm side-panel tab.** Appears automatically when a swarm starts (`autoOpenSwarmBoard`, on by default) and can be toggled anytime from the composer pill, composer `+` menu (**Antigravity: Open Swarm Board**), or Command Palette (**Antigravity: Toggle Swarm Board**). Shows the swarm title, plain-language status counts, goal progress, and a unified branching **Swarm Tree** linking `@coordinator`, clickable `plan.json` or `view.json` workstream branches (with optional inline **Goals**), compact 1-line worker rows (plus nested worker-spawned helpers), model and reasoning level labels (such as `neon · xhigh` and `opus · high`), live tool or error sub-lines on active rows, multi-post badges, `Archive (+N)` folding for older unplanned killed workers, and aligned inline wave timing bars with follow-up reply ticks. Below the tree sit a **Tasks** / **Feed** switcher with single-header ticket cards, collapsed-by-default briefs and replies, explicit `@sender -> @recipient` routing, `All` / `Active` / `Done` filters, `Expand all` / `Collapse all`, adaptive polling, and a **Timeline** view with BB's lightbox carousel for board `Screenshot:` posts.
 - **Swarm composer pill.** Shows `<title> · <status> · M posts` (for example `Coordinator working · 7/7 done · 15 posts`, plus screenshot count when present) above the composer so you can toggle the Swarm tab in one click.
 - **Clean coordinator timeline.** Filters multiplexed swarm worker tool calls out of the main thread timeline automatically while surfacing one collapsed **Swarm worker finished** (or blocked/stalled) card per worker completion post, alongside readable `swarm`, `post_message`, `read_board`, and `swarm_wait` cards.
 - **Works on local and remote hosts.** The host reads `<appData>/brain/<conversationId>/.system_generated/swarm/` from the session's bound profile. Older bindings fall back to the host profile until the session opens or resumes.
@@ -119,7 +119,7 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 ### See what commands are doing and manage the CLI in BB
 
 - **Per-model reasoning and host-level model cache.** Discovers live models (`Gemini`, `Claude`, `GPT-OSS`) once per host (`models.scope: "host"`) and exposes each model's reasoning ladder (`low` through `max` where supported).
-- **Readable command cards and sandbox-escape guard.** Shows Antigravity's `toolSummary` as the title and displays command output once, with the exit code. The **Outside of sandbox** badge marks `BypassSandbox` calls. The `acceptEditsApproval` setting can auto-approve routine commands and keep the prompt for sandbox escapes.
+- **Readable command and MCP tool cards with sandbox-escape guard.** Shows Antigravity's `toolSummary` as the title and displays command output once with the exit code, classifies `agy 1.5.26+` lazy `call_mcp_tool` invocations into native BB tool cards, marks `BypassSandbox` calls with **Outside of sandbox**, and lets `acceptEditsApproval` auto-approve routine commands while still prompting on sandbox escapes.
 - **Live background banners and BB delegation.** Tracks backgrounded commands, timers, and subagents in BB's background task banner across restarts, with an optional `subagentsDisabled` toggle to delegate via visible BB child threads instead.
 - **User and workspace skills plus workspace MCP servers.** Indexes personal (`.gemini/antigravity-cli/skills`, `.gemini/skills`, `.gemini/config/skills`, `.agents/skills`) and ancestor workspace (`.agents/skills`, `.agent/skills`) skill roots, plus the skills of enabled `agy` plugins (`<geminiDir>/config/plugins`, `<appDataDir>/plugins`, workspace `.agents/plugins` and `.agent/plugins`), in BB's picker while leaving CLI-internal prompts inside `agy`, and forwards workspace `.mcp.json` servers plus expandable image read previews through BB's shared ACP bridge.
 - **Built-in CLI install, update checks, and sign-in health.** Detects missing `agy` or versions below `1.5.0`, verifies sign-in without spending tokens, guides signed-out setups to `agy acp --login`, checks for newer CLI releases in **Settings -> Updates**, and wires BB's **Install** and **Update** (`agy update`) actions.
@@ -185,6 +185,8 @@ Configure plugin settings under **Settings -> Installed plugins -> Antigravity P
 | `subagentsDisabled` | `false` | Disables Antigravity's built-in subagent tools so agents delegate via visible BB child threads instead. Does not affect `/swarm`. |
 | `acceptEditsApproval` | `"ask"` | Controls Accept edits approval prompts on new turns: `ask` (ask for each request), `auto-in-sandbox` (auto-approve in sandbox, still ask on sandbox escape), or `auto-all` (auto-approve all requests). |
 | `sandbox` | `false` | Passes `--sandbox` on new threads instead of inheriting your CLI default. |
+
+Below those five toggles, the **Built-in Antigravity coexistence** section shows whether BB's built-in `acp-antigravity` provider is enabled alongside your open built-in thread count, with a one-click **Disable built-in** / **Re-enable built-in** button synchronized with BB's **Settings -> Providers**.
 
 ## Known limits and troubleshooting
 
