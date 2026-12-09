@@ -19,7 +19,17 @@ import {
   isAgyAcpProxyDisabledForRequest,
   isSafeProxyStateId,
 } from "./acp-proxy.ts";
-import { resolveAgyProfile } from "./agy-fork.ts";
+import {
+  BB_ANTIGRAVITY_APP_DATA_DIR_ENV,
+  BB_ANTIGRAVITY_GEMINI_DIR_ENV,
+  resolveAgyProfile,
+  resolveAntigravityProfileArgs,
+} from "./agy-fork.ts";
+export {
+  BB_ANTIGRAVITY_APP_DATA_DIR_ENV,
+  BB_ANTIGRAVITY_GEMINI_DIR_ENV,
+  resolveAntigravityProfileArgs,
+};
 import { atomicWriteFile, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 
 const ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
@@ -185,33 +195,10 @@ export function resolveAntigravityCommand(command: string, options?: { cwd?: str
   }
 }
 
-export const BB_ANTIGRAVITY_GEMINI_DIR_ENV = "BB_ANTIGRAVITY_GEMINI_DIR";
-export const BB_ANTIGRAVITY_APP_DATA_DIR_ENV = "BB_ANTIGRAVITY_APP_DATA_DIR";
-
 function nonEmptyEnvValue(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function hasFlag(args: readonly unknown[], names: readonly string[]): boolean {
-  return args.some(arg => {
-    if (typeof arg !== "string") return false;
-    return names.some(name => arg === name || arg.startsWith(`${name}=`));
-  });
-}
-
-export function resolveAntigravityProfileArgs(env: Record<string, unknown>, args: readonly unknown[] = []): string[] {
-  const extraArgs: string[] = [];
-  const geminiDir = nonEmptyEnvValue(env[BB_ANTIGRAVITY_GEMINI_DIR_ENV]);
-  if (geminiDir !== null && !hasFlag(args, ["--gemini-dir", "--gemini_dir"])) {
-    extraArgs.push("--gemini-dir", geminiDir);
-  }
-  const appDataDir = nonEmptyEnvValue(env[BB_ANTIGRAVITY_APP_DATA_DIR_ENV]);
-  if (appDataDir !== null && !hasFlag(args, ["--app-data-dir", "--app_data_dir"])) {
-    extraArgs.push("--app-data-dir", appDataDir);
-  }
-  return extraArgs;
 }
 
 function applyProfileFlags(spec: Record<string, any>, env: Record<string, unknown>): void {

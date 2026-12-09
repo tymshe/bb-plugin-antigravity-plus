@@ -1345,3 +1345,50 @@ test('call_mcp_tool maps to native BB tool cards instead of command executions',
   });
   assert.equal(deltaItemShapeSchema.parse(failed.item).error, 'MCP server timed out');
 });
+
+test('swarm_worker_result classifies into collapsed native tool cards with read kind and full resultText', () => {
+  assert.equal(mapAntigravityToolKind('swarm_worker_result'), 'read');
+
+  const done = classifyToolCall({
+    toolCallId: 'antigravity-swarm-result:8',
+    sessionUpdate: 'tool_call_update',
+    name: 'swarm_worker_result',
+    kind: 'read',
+    status: 'completed',
+    rawInput: { agent: 'ui-ux-auditor', seq: 8, tag: 'done', summary: 'W1 UI audit complete' },
+    content: [{ type: 'content', content: { type: 'text', text: '@coordinator [done] W1 UI audit complete\n1. Hole A' } }],
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(done.item), {
+    type: 'tool',
+    tool: 'swarm_worker_result',
+    args: { agent: 'ui-ux-auditor', seq: 8, tag: 'done' },
+  });
+  const donePres = deltaPresentationSchema.parse(done.presentation);
+  assert.equal(donePres.label?.completed, 'Swarm worker finished');
+  assert.equal(donePres.icon?.glyph, 'CheckCircle2');
+  assert.equal(donePres.title, '@ui-ux-auditor · W1 UI audit complete');
+  assert.equal(donePres.detail, 'Board #8');
+
+  const blocked = classifyToolCall({
+    toolCallId: 'antigravity-swarm-result:9',
+    sessionUpdate: 'tool_call_update',
+    name: 'swarm_worker_result',
+    kind: 'read',
+    status: 'completed',
+    rawInput: { agent: 'harness', seq: 9, tag: 'blocked', summary: 'Missing fixture' },
+  });
+  const blockedPres = deltaPresentationSchema.parse(blocked.presentation);
+  assert.equal(blockedPres.label?.completed, 'Swarm worker blocked');
+  assert.equal(blockedPres.icon?.glyph, 'AlertTriangle');
+
+  // toolIdentity preserves kind: "read" even when wire kind is omitted, preventing injected-tool binding.
+  assert.deepEqual(
+    toolIdentity({
+      toolCallId: 'antigravity-swarm-result:8',
+      sessionUpdate: 'tool_call_update',
+      name: 'swarm_worker_result',
+    }),
+    { name: 'swarm_worker_result', kind: 'read' },
+  );
+  assert.equal(CANONICAL_ANTIGRAVITY_TOOLS.has('swarm_worker_result'), true);
+});

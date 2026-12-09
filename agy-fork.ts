@@ -32,6 +32,35 @@ import { isAbsolute, join, normalize } from "node:path";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const BB_ANTIGRAVITY_GEMINI_DIR_ENV = "BB_ANTIGRAVITY_GEMINI_DIR";
+export const BB_ANTIGRAVITY_APP_DATA_DIR_ENV = "BB_ANTIGRAVITY_APP_DATA_DIR";
+
+function nonEmptyProfileEnv(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function hasProfileFlag(args: readonly unknown[], names: readonly string[]): boolean {
+  return args.some(arg => {
+    if (typeof arg !== "string") return false;
+    return names.some(name => arg === name || arg.startsWith(`${name}=`));
+  });
+}
+
+export function resolveAntigravityProfileArgs(env: Record<string, unknown>, args: readonly unknown[] = []): string[] {
+  const extraArgs: string[] = [];
+  const geminiDir = nonEmptyProfileEnv(env[BB_ANTIGRAVITY_GEMINI_DIR_ENV]);
+  if (geminiDir !== null && !hasProfileFlag(args, ["--gemini-dir", "--gemini_dir"])) {
+    extraArgs.push("--gemini-dir", geminiDir);
+  }
+  const appDataDir = nonEmptyProfileEnv(env[BB_ANTIGRAVITY_APP_DATA_DIR_ENV]);
+  if (appDataDir !== null && !hasProfileFlag(args, ["--app-data-dir", "--app_data_dir"])) {
+    extraArgs.push("--app-data-dir", appDataDir);
+  }
+  return extraArgs;
+}
+
 interface Statement {
   all(...params: unknown[]): any[];
   run(...params: unknown[]): unknown;

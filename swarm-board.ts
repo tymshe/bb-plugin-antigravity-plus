@@ -11,8 +11,7 @@ import {
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveAgyAppDataDir } from "./agy-fork.ts";
-import { resolveAntigravityProfileArgs } from "./cli.ts";
+import { resolveAgyAppDataDir, resolveAntigravityProfileArgs } from "./agy-fork.ts";
 import { BoundedMap } from "./runtime-primitives.ts";
 import {
   SWARM_SCREENSHOT_ID_PATTERN,
@@ -100,6 +99,25 @@ const EMPTY_LIVE_INFO: MemberLiveInfo = {
 };
 
 const transcriptInfoCache = new BoundedMap<string, CachedTranscriptEntry>(MAX_TRANSCRIPT_CACHE);
+
+interface CachedWorkerIdsEntry {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  workerIds: ReadonlySet<string>;
+}
+
+interface CachedBoardMessagesEntry {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  latestSeq: number;
+  messages: readonly SwarmMessage[];
+}
+
+const EMPTY_WORKER_IDS: ReadonlySet<string> = new Set<string>();
+const workerIdsCache = new BoundedMap<string, CachedWorkerIdsEntry>(MAX_TRANSCRIPT_CACHE);
+const boardMessagesCache = new BoundedMap<string, CachedBoardMessagesEntry>(MAX_TRANSCRIPT_CACHE);
 
 export function resolveSwarmAppDataDir(options?: ReadSwarmBoardOptions): string {
   if (options?.appDataDir) return options.appDataDir;
@@ -705,6 +723,104 @@ function matchesImageMagic(buf: Buffer, mimeType: string): boolean {
     default:
       return false;
   }
+}
+
+export function readSwarmWorkerConversationIds(
+  providerThreadId: string,
+  options?: ReadSwarmBoardOptions,
+): ReadonlySet<string> {
+  const trimmedId = providerThreadId.trim();
+  if (!UUID_PATTERN.test(trimmedId)) return EMPTY_WORKER_IDS;
+  const appDataDir = resolveSwarmAppDataDir(options);
+  const membersPath = join(appDataDir, "brain", trimmedId, ".system_generated", "swarm", "members.json");
+  try {
+    const st = statSync(membersPath);
+    if (!st.isFile()) return EMPTY_WORKER_IDS;
+    const cached = workerIdsCache.get(membersPath);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs) {
+      workerIdsCache.touch(membersPath);
+      return cached.workerIds;
+    }
+  } catch {
+    workerIdsCache.delete(membersPath);
+    return EMPTY_WORKER_IDS;
+  }
+
+  const opened = openRegularFileReadOnly(membersPath);
+  if (!opened) return EMPTY_WORKER_IDS;
+  let rawText: string | null = null;
+  try {
+    const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
+    if (opened.size > 0 && opened.size <= maxBytes) {
+      rawText = readExactBytes(opened.fd, opened.size, 0).toString("utf8");
+    }
+  } catch {
+    rawText = null;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* ignore */ }
+  }
+
+  const parsed = parseMembers(parseJsonObject(rawText));
+  const coordLower = trimmedId.toLowerCase();
+  const ids = new Set<string>();
+  for (const { member, conversationId } of parsed.entries) {
+    if (member.role === "coordinator" || member.name.toLowerCase() === "coordinator") continue;
+    if (!conversationId || !UUID_PATTERN.test(conversationId)) continue;
+    const lower = conversationId.toLowerCase();
+    if (lower !== coordLower) ids.add(lower);
+  }
+  workerIdsCache.set(membersPath, {
+    size: opened.size,
+    mtimeMs: opened.mtimeMs,
+    ctimeMs: opened.ctimeMs,
+    workerIds: ids,
+  });
+  return ids;
+}
+
+export function readNewSwarmBoardMessages(
+  providerThreadId: string,
+  afterSeq: number,
+  options?: ReadSwarmBoardOptions,
+): { latestSeq: number; messages: SwarmMessage[] } {
+  const trimmedId = providerThreadId.trim();
+  if (!UUID_PATTERN.test(trimmedId)) return { latestSeq: afterSeq, messages: [] };
+  const appDataDir = resolveSwarmAppDataDir(options);
+  const boardPath = join(appDataDir, "brain", trimmedId, ".system_generated", "swarm", "board.jsonl");
+  try {
+    const st = statSync(boardPath);
+    if (!st.isFile()) return { latestSeq: afterSeq, messages: [] };
+    const cached = boardMessagesCache.get(boardPath);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs) {
+      boardMessagesCache.touch(boardPath);
+      if (cached.latestSeq <= afterSeq) return { latestSeq: cached.latestSeq, messages: [] };
+      return {
+        latestSeq: cached.latestSeq,
+        messages: cached.messages.filter((m) => m.seq > afterSeq),
+      };
+    }
+  } catch {
+    boardMessagesCache.delete(boardPath);
+    return { latestSeq: afterSeq, messages: [] };
+  }
+
+  const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
+  const boardRaw = readBoundedTailLines(boardPath, maxBytes);
+  if (!boardRaw) return { latestSeq: afterSeq, messages: [] };
+  const { messages } = parseBoardMessages(boardRaw);
+  const sorted = [...messages].sort((a, b) => a.seq - b.seq);
+  const latestSeq = sorted.reduce((max, m) => Math.max(max, m.seq), 0);
+  boardMessagesCache.set(boardPath, {
+    size: boardRaw.size,
+    mtimeMs: boardRaw.mtimeMs,
+    ctimeMs: boardRaw.ctimeMs,
+    latestSeq,
+    messages: sorted,
+  });
+  return {
+    latestSeq: Math.max(afterSeq, latestSeq),
+    messages: sorted.filter((m) => m.seq > afterSeq),
+  };
 }
 
 export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoardOptions): SwarmBoardSnapshot {

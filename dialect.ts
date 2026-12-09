@@ -93,6 +93,7 @@ export const CANONICAL_ANTIGRAVITY_TOOLS: ReadonlySet<string> = new Set([
   "post_message",
   "read_board",
   "swarm_wait",
+  "swarm_worker_result",
   // Background tasks & scheduling
   "manage_task",
   "schedule",
@@ -512,6 +513,7 @@ export function mapAntigravityToolKind(toolName: string | null, fallbackKind?: A
     case "list_dir":
     case "list_resources":
     case "read_resource":
+    case "swarm_worker_result":
       return "read";
     case "write_file":
     case "edit_file":
@@ -1257,6 +1259,48 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
           type: "tool",
           tool: "swarm",
           args: event.rawInput,
+        },
+      };
+    }
+
+    case "swarm_worker_result": {
+      const agent =
+        typeof rawInput.agent === "string" && rawInput.agent.trim() ? rawInput.agent.trim() : "worker";
+      const tag = typeof rawInput.tag === "string" ? rawInput.tag.trim().toLowerCase() : "done";
+      const seq =
+        typeof rawInput.seq === "number" && Number.isSafeInteger(rawInput.seq) ? rawInput.seq : undefined;
+      const summary =
+        typeof rawInput.summary === "string" && rawInput.summary.trim() ? rawInput.summary.trim() : undefined;
+      const isWarn = tag === "blocked" || tag === "stall";
+      const labelText =
+        tag === "blocked"
+          ? "Swarm worker blocked"
+          : tag === "stall"
+            ? "Swarm worker stalled"
+            : "Swarm worker finished";
+      const cardTitle = summary
+        ? `@${agent} · ${summary.length > 96 ? `${summary.slice(0, 93)}...` : summary}`
+        : `@${agent}`;
+      const detail = seq !== undefined ? `Board #${seq}` : undefined;
+      const presentation: DialectPresentation = {
+        label: { pending: labelText, completed: labelText },
+        icon: { glyph: isWarn ? "AlertTriangle" : "CheckCircle2" },
+        title: cardTitle,
+        ...(detail ? { detail } : {}),
+      };
+      return {
+        kind: "tool_use",
+        tool: "swarm_worker_result",
+        detail: summary ?? detail ?? null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: "swarm_worker_result",
+          args: {
+            agent,
+            ...(seq !== undefined ? { seq } : {}),
+            tag,
+          },
         },
       };
     }

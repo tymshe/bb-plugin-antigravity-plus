@@ -5,7 +5,12 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { readSwarmBoard, readSwarmScreenshot } from "../swarm-board.ts";
+import {
+  readNewSwarmBoardMessages,
+  readSwarmBoard,
+  readSwarmScreenshot,
+  readSwarmWorkerConversationIds,
+} from "../swarm-board.ts";
 import {
   swarmBoardSnapshotSchema,
   swarmMentionPattern,
@@ -641,5 +646,63 @@ test("readSwarmBoard and readSwarmScreenshot resist non-UUID member dirs, UNC/re
       const fifoBoard = swarmBoardSnapshotSchema.parse(readSwarmBoard(VALID_ID, { appDataDir }));
       assert.equal(fifoBoard.headline, null);
     }
+  });
+});
+
+test("readSwarmWorkerConversationIds and readNewSwarmBoardMessages expose stat-cached worker UUIDs and incremental board cursors", () => {
+  withTempAppData((appDataDir) => {
+    const swarmDir = join(appDataDir, "brain", VALID_ID, ".system_generated", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          coordinator: { role: "coordinator", phase: "RUNNING", killed: false, conversation_id: VALID_ID },
+          "worker-1": { role: "worker", phase: "RUNNING", killed: false, conversation_id: WORKER_CONV_ID.toUpperCase() },
+          "worker-bad": { role: "worker", phase: "RUNNING", killed: false, conversation_id: "." },
+        },
+      }),
+    );
+
+    const firstIds = readSwarmWorkerConversationIds(VALID_ID, { appDataDir });
+    assert.deepEqual([...firstIds], [WORKER_CONV_ID]);
+
+    // Adding a second worker updates the stat-cached set.
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          coordinator: { role: "coordinator", phase: "RUNNING", killed: false, conversation_id: VALID_ID },
+          "worker-1": { role: "worker", phase: "RUNNING", killed: false, conversation_id: WORKER_CONV_ID },
+          "worker-2": { role: "worker", phase: "RUNNING", killed: false, conversation_id: OTHER_CONV_ID },
+        },
+      }),
+    );
+    const updatedIds = readSwarmWorkerConversationIds(VALID_ID, { appDataDir });
+    assert.deepEqual([...updatedIds].sort(), [WORKER_CONV_ID, OTHER_CONV_ID].sort());
+
+    writeFileSync(
+      join(swarmDir, "board.jsonl"),
+      [
+        JSON.stringify({ seq: 1, agent: "coordinator", text: "@worker-1 start", kind: "brief" }),
+        JSON.stringify({ seq: 2, agent: "worker-1", text: "@coordinator [done] finished part 1" }),
+      ].join("\n"),
+    );
+    const initial = readNewSwarmBoardMessages(VALID_ID, 0, { appDataDir });
+    assert.equal(initial.latestSeq, 2);
+    assert.deepEqual(initial.messages.map((m) => m.seq), [1, 2]);
+    assert.deepEqual(readNewSwarmBoardMessages(VALID_ID, 2, { appDataDir }).messages, []);
+
+    writeFileSync(
+      join(swarmDir, "board.jsonl"),
+      [
+        JSON.stringify({ seq: 1, agent: "coordinator", text: "@worker-1 start", kind: "brief" }),
+        JSON.stringify({ seq: 2, agent: "worker-1", text: "@coordinator [done] finished part 1" }),
+        JSON.stringify({ seq: 3, agent: "worker-2", text: "@coordinator [done] finished part 2" }),
+      ].join("\n"),
+    );
+    const next = readNewSwarmBoardMessages(VALID_ID, 2, { appDataDir });
+    assert.equal(next.latestSeq, 3);
+    assert.deepEqual(next.messages.map((m) => m.seq), [3]);
   });
 });

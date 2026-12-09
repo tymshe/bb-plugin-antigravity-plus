@@ -70,6 +70,8 @@ import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
+import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
+import { classifyMessageTag, extractMessageSummaryLine } from "./swarm-view.ts";
 
 export const AGY_ACP_PROXY_FLAG = "--agy-acp-proxy";
 export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
@@ -88,6 +90,14 @@ const ACP_SESSION_BUSY_ERROR_CODE = -32003;
 const BB_BRIDGE_MCP_SERVER = "bb-bridge";
 const BB_BRIDGE_TOOL_PREFIX = `mcp_${BB_BRIDGE_MCP_SERVER}_`;
 const LAZY_MCP_TOOL = "call_mcp_tool";
+const SWARM_WORKER_TOOL_CALL_PREFIX_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):/i;
+const SWARM_COORDINATOR_TOOLS = new Set(["swarm", "read_board", "swarm_wait", "post_message"]);
+
+function extractSwarmWorkerPrefixUuid(toolCallId: unknown): string | null {
+  if (typeof toolCallId !== "string") return null;
+  const match = SWARM_WORKER_TOOL_CALL_PREFIX_RE.exec(toolCallId);
+  return match?.[1]?.toLowerCase() ?? null;
+}
 
 function serverNames(mcpServers: unknown): string[] {
   if (!Array.isArray(mcpServers)) return [];
@@ -744,6 +754,8 @@ export interface AgyAcpProxyOptions {
   launchInstructions?: string;
   /** Refuse falling back to `session/new` if restoring the existing session fails (auth-reload guard). */
   requireRestore?: boolean;
+  /** Antigravity app data directory for read-only swarm membership and board completion checks. */
+  appDataDir?: string;
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
   log?(message: string): void;
@@ -764,6 +776,8 @@ export class AgyAcpProxy {
   private readonly internal = new Map<string, (response: Json) => void>();
   private readonly permissionRequests = new Map<unknown, { sessionId: string; rejectOptionIds: Set<string> }>();
   private readonly deniedSessions = new Set<string>();
+  private readonly swarmBoardCursors = new Map<string, number>();
+  private readonly activeSwarmSessions = new Set<string>();
   private readonly queue: string[] = [];
   private blocked = 0;
   private followUpBlocked = 0;
@@ -841,6 +855,7 @@ export class AgyAcpProxy {
           break;
         case "session/load":
         case "session/resume":
+          if (typeof params.sessionId === "string") this.seedSwarmBoardCursor(params.sessionId, true);
           if (this.requireRestore) this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
         case "session/prompt": {
@@ -893,6 +908,7 @@ export class AgyAcpProxy {
     if (message?.method === "session/update") {
       if (this.compactions.size > 0) this.recordCompactionText(message);
       if (this.deniedSessions.size > 0) this.clearDenialOnAgentMessage(message);
+      if (this.handleSwarmSessionUpdate(message)) return;
     }
     if (message && isResponse(message)) {
       const callback = typeof message.id === "string" ? this.internal.get(message.id) : undefined;
@@ -938,6 +954,9 @@ export class AgyAcpProxy {
         }));
       }
       if (isPromptResponse && !compaction && promptSessionId && this.continueAfterDenial(message, promptSessionId)) return;
+      if (isPromptResponse && !message.error && promptSessionId && this.activeSwarmSessions.has(promptSessionId)) {
+        this.flushSwarmCompletions(promptSessionId);
+      }
       if (this.restoreRequests.delete(message.id) && message.error) {
         this.restoreFailedMessage =
           typeof message.error.message === "string" && message.error.message.trim().length > 0
@@ -957,6 +976,7 @@ export class AgyAcpProxy {
         const sessionId = message.result?.sessionId;
         if (typeof sessionId === "string") {
           this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
+          this.seedSwarmBoardCursor(sessionId, false);
           if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
         }
       }
@@ -968,8 +988,112 @@ export class AgyAcpProxy {
     this.sessions.delete(sessionId);
     this.cancelledSessions.delete(sessionId);
     this.deniedSessions.delete(sessionId);
+    this.swarmBoardCursors.delete(sessionId);
+    this.activeSwarmSessions.delete(sessionId);
     for (const [id, request] of this.permissionRequests) {
       if (request.sessionId === sessionId) this.permissionRequests.delete(id);
+    }
+  }
+
+  private seedSwarmBoardCursor(sessionId: string, readExisting: boolean): void {
+    const appDataDir = this.options.appDataDir;
+    if (!appDataDir) return;
+    if (!readExisting) {
+      if (!this.swarmBoardCursors.has(sessionId)) this.swarmBoardCursors.set(sessionId, 0);
+      return;
+    }
+    if (this.swarmBoardCursors.has(sessionId)) return;
+    const current = readNewSwarmBoardMessages(sessionId, 0, { appDataDir });
+    this.swarmBoardCursors.set(sessionId, current.latestSeq);
+    if (current.latestSeq > 0) this.activeSwarmSessions.add(sessionId);
+  }
+
+  /**
+   * Filters multiplexed swarm worker tool calls (`<worker-uuid>:call_...`) out of the coordinator's
+   * main timeline while emitting one collapsed completion card per new worker `[done]`/`[blocked]`/`[stall]`
+   * post on `board.jsonl`. Returns `true` when the incoming frame was dropped.
+   */
+  private handleSwarmSessionUpdate(message: Json): boolean {
+    const appDataDir = this.options.appDataDir;
+    if (!appDataDir) return false;
+    const sessionId = message.params?.sessionId;
+    const update = message.params?.update;
+    if (typeof sessionId !== "string" || !update || typeof update !== "object") return false;
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false;
+
+    const prefixUuid = extractSwarmWorkerPrefixUuid(update.toolCallId);
+    if (prefixUuid && prefixUuid !== sessionId.toLowerCase()) {
+      const workerIds = readSwarmWorkerConversationIds(sessionId, { appDataDir });
+      if (workerIds.has(prefixUuid)) {
+        this.activeSwarmSessions.add(sessionId);
+        this.flushSwarmCompletions(sessionId);
+        return true;
+      }
+    }
+
+    const toolName = typeof update.name === "string" ? update.name : "";
+    if (SWARM_COORDINATOR_TOOLS.has(toolName)) {
+      this.activeSwarmSessions.add(sessionId);
+      this.flushSwarmCompletions(sessionId);
+    }
+    return false;
+  }
+
+  private flushSwarmCompletions(sessionId: string): void {
+    const appDataDir = this.options.appDataDir;
+    if (!appDataDir) return;
+    if (this.cancelledSessions.has(sessionId) || this.hasActiveCompaction(sessionId)) return;
+    const cursor = this.swarmBoardCursors.get(sessionId) ?? 0;
+    const { latestSeq, messages } = readNewSwarmBoardMessages(sessionId, cursor, { appDataDir });
+    if (latestSeq > cursor) {
+      this.swarmBoardCursors.set(sessionId, latestSeq);
+    }
+    for (const msg of messages) {
+      if (msg.agent.toLowerCase() === "coordinator") continue;
+      const tag = classifyMessageTag(msg);
+      if (tag !== "done" && tag !== "blocked" && tag !== "stall") continue;
+      const summary = extractMessageSummaryLine(msg.text, { maxLen: 110 });
+      const toolCallId = `antigravity-swarm-result:${msg.seq}`;
+      const title = summary ? `@${msg.agent} · ${summary}` : `@${msg.agent}`;
+      const rawInput = {
+        agent: msg.agent,
+        seq: msg.seq,
+        tag,
+        ...(summary ? { summary } : {}),
+      };
+      this.options.toClient(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            name: "swarm_worker_result",
+            kind: "read",
+            status: "in_progress",
+            title,
+            rawInput,
+          },
+        },
+      }));
+      this.options.toClient(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            name: "swarm_worker_result",
+            kind: "read",
+            status: "completed",
+            title,
+            rawInput,
+            content: [{ type: "content", content: { type: "text", text: msg.text } }],
+          },
+        },
+      }));
     }
   }
 
@@ -1363,6 +1487,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toAgent,
     toClient,
     store: createInstructionStore(stateDir, appDataDir, log),
+    appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
     ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),

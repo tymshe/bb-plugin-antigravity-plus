@@ -853,6 +853,130 @@ test('forwards lazy bb-bridge requests to BB during cancel and compaction', () =
   assert.deepEqual(h.toClient.map(m => m.id), [83]);
 });
 
+test('filters swarm worker tool calls out of the main timeline and emits collapsed worker completion cards', () => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-proxy-swarm-'));
+  try {
+    const coordId = '11111111-1111-4111-8111-111111111111';
+    const workerId = '22222222-2222-4222-8222-222222222222';
+    const nonSwarmSubagentId = '33333333-3333-4333-8333-333333333333';
+    const swarmDir = join(appDataDir, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        members: {
+          coordinator: { role: 'coordinator', phase: 'RUNNING', killed: false, conversation_id: coordId },
+          'ui-auditor': { role: 'worker', phase: 'RUNNING', killed: false, conversation_id: workerId },
+        },
+      }),
+    );
+
+    const toAgent = [];
+    const toClient = [];
+    const proxy = new AgyAcpProxy({
+      toAgent: l => toAgent.push(JSON.parse(l)),
+      toClient: l => toClient.push(JSON.parse(l)),
+      store: createInstructionStore(undefined),
+      appDataDir,
+    });
+
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/work', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: coordId } }));
+    proxy.fromClient(line({ id: 2, method: 'session/prompt', params: { sessionId: coordId, prompt: [{ type: 'text', text: '/swarm audit' }] } }));
+    toClient.length = 0;
+
+    // 1. Coordinator's own tool call passes through untouched.
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'call_coord_1', name: 'swarm', status: 'in_progress', rawInput: { action: 'add', name: 'ui-auditor' } },
+      },
+    }));
+    assert.equal(toClient.length, 1);
+    assert.equal(toClient[0].params.update.toolCallId, 'call_coord_1');
+    toClient.length = 0;
+
+    // 2. Multiplexed swarm worker tool_call and tool_call_update are dropped.
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: `${workerId}:call_100`, name: 'run_command', kind: 'execute', status: 'in_progress', rawInput: { CommandLine: 'ls' } },
+      },
+    }));
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call_update', toolCallId: `${workerId}:call_100`, name: 'run_command', kind: 'execute', status: 'completed' },
+      },
+    }));
+    assert.equal(toClient.length, 0);
+
+    // 3. Unrelated non-swarm UUID prefix (e.g. regular subagent) and permission requests still pass through.
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: `${nonSwarmSubagentId}:call_200`, name: 'read_file', kind: 'read', status: 'in_progress' },
+      },
+    }));
+    proxy.fromAgent(line({
+      id: 99,
+      method: 'session/request_permission',
+      params: {
+        sessionId: coordId,
+        toolCall: { toolCallId: `${workerId}:call_101`, title: 'Run shell', kind: 'execute' },
+        options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+      },
+    }));
+    assert.equal(toClient.length, 2);
+    assert.equal(toClient[0].params.update.toolCallId, `${nonSwarmSubagentId}:call_200`);
+    assert.equal(toClient[1].method, 'session/request_permission');
+    toClient.length = 0;
+
+    // 4. When worker posts [done] on board.jsonl, a single paired swarm_worker_result card emits on board activity/turn end.
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: '@ui-auditor Audit UI', kind: 'brief' }),
+        JSON.stringify({ seq: 2, agent: 'ui-auditor', text: '@coordinator starting now' }),
+        JSON.stringify({ seq: 3, agent: 'ui-auditor', text: '@coordinator [done] **UI audit complete**\n1. Finding A' }),
+      ].join('\n'),
+    );
+    proxy.fromAgent(line({ id: 2, result: { stopReason: 'end_turn' } }));
+
+    // Expect: tool_call(in_progress) + tool_call_update(completed) for #3, then prompt response id=2.
+    assert.equal(toClient.length, 3);
+    assert.equal(toClient[0].params.update.sessionUpdate, 'tool_call');
+    assert.equal(toClient[0].params.update.name, 'swarm_worker_result');
+    assert.equal(toClient[0].params.update.kind, 'read');
+    assert.equal(toClient[0].params.update.toolCallId, 'antigravity-swarm-result:3');
+    assert.equal(toClient[1].params.update.sessionUpdate, 'tool_call_update');
+    assert.equal(toClient[1].params.update.status, 'completed');
+    assert.match(toClient[1].params.update.content[0].content.text, /Finding A/);
+    assert.equal(toClient[2].id, 2);
+
+    // 5. Resuming an existing swarm seeds the cursor to latestSeq so historical [done] posts never replay.
+    const toClientResume = [];
+    const resumedProxy = new AgyAcpProxy({
+      toAgent: () => {},
+      toClient: l => toClientResume.push(JSON.parse(l)),
+      store: createInstructionStore(undefined),
+      appDataDir,
+    });
+    resumedProxy.fromClient(line({ id: 10, method: 'session/resume', params: { sessionId: coordId, cwd: '/work', mcpServers: [] } }));
+    resumedProxy.fromAgent(line({ id: 10, result: {} }));
+    resumedProxy.fromClient(line({ id: 11, method: 'session/prompt', params: { sessionId: coordId, prompt: [{ type: 'text', text: 'follow up' }] } }));
+    toClientResume.length = 0;
+    resumedProxy.fromAgent(line({ id: 11, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(toClientResume.map(m => m.id), [11]);
+  } finally {
+    rmSync(appDataDir, { recursive: true, force: true });
+  }
+});
+
 test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker in place without a second session/new', { skip: process.platform === 'win32' }, async t => {
   const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
   const { root, env, launches } = setupFakeAgy(t, agent);

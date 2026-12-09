@@ -7,6 +7,7 @@ import {
 } from "./swarm-contract.ts";
 
 export type SwarmMemberState = "working" | "thinking" | "waiting" | "error" | "stopped";
+export type SwarmMemberDisplayState = SwarmMemberState | "done";
 export type SwarmMessageTagKind = "brief" | "done" | "stall" | "blocked";
 export type SwarmTicketStatus = "active" | "done" | "standalone";
 
@@ -417,4 +418,145 @@ export function computePlanThreadProgress(
     }
   }
   return { done, total };
+}
+
+/**
+ * Resolves a member's UI display state, promoting resting workers whose latest ticket has a
+ * `[done]` reply from ambiguous `waiting` to `done`.
+ */
+export function resolveSwarmMemberDisplayState(
+  member: SwarmMember,
+  tickets: readonly SwarmBoardTicket[],
+): SwarmMemberDisplayState {
+  const base = resolveSwarmMemberState(member);
+  if (base !== "waiting") return base;
+  if (member.role === "coordinator" || member.name.toLowerCase() === "coordinator") return base;
+  const targetLower = member.name.toLowerCase();
+  let latest: SwarmBoardTicket | null = null;
+  for (const ticket of tickets) {
+    if (ticket.targetAgent?.toLowerCase() === targetLower) {
+      latest = ticket;
+    }
+  }
+  if (latest && latest.replies.some((reply) => isDoneStatusMessage(reply))) {
+    return "done";
+  }
+  return base;
+}
+
+/** Strips leading mentions, status tags, and inline markdown to produce a concise 1-line summary. */
+export function extractMessageSummaryLine(
+  text: string,
+  options?: { stripTarget?: string | null; maxLen?: number },
+): string {
+  const maxLen = options?.maxLen ?? 140;
+  let working = options?.stripTarget ? stripLeadingTargetMention(text, options.stripTarget) : text;
+  working = stripLeadingMentions(working);
+  working = working
+    .replace(DONE_STATUS_RE, "")
+    .replace(STALL_STATUS_RE, "")
+    .replace(BLOCKED_STATUS_RE, "")
+    .trimStart();
+  const firstNonEmpty =
+    working
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  const cleaned = firstNonEmpty
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3).trimEnd()}...` : cleaned;
+}
+
+/** Returns the latest `[done]` summary headline for a worker, if they have posted one. */
+export function getLatestDoneSummaryForAgent(
+  agentName: string,
+  tickets: readonly SwarmBoardTicket[],
+  maxLen = 96,
+): string | null {
+  const lower = agentName.toLowerCase();
+  let latestReply: SwarmMessage | null = null;
+  for (const ticket of tickets) {
+    if (ticket.targetAgent?.toLowerCase() !== lower) continue;
+    for (const reply of ticket.replies) {
+      if (isDoneStatusMessage(reply)) latestReply = reply;
+    }
+  }
+  if (!latestReply) return null;
+  const line = extractMessageSummaryLine(latestReply.text, { maxLen });
+  return line || null;
+}
+
+/** Extracts ordered `@recipient` handles addressed at the start or body of a board post. */
+export function extractMessageRecipients(
+  text: string,
+  author: string,
+  knownNames: readonly string[],
+): string[] {
+  const authorLower = author.toLowerCase();
+  const recipients: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string) => {
+    const lower = name.toLowerCase();
+    if (lower === authorLower || seen.has(lower)) return;
+    seen.add(lower);
+    recipients.push(name);
+  };
+
+  const trimmed = text.trimStart();
+  if (BROADCAST_MENTION_RE.test(trimmed)) {
+    add("all");
+  }
+
+  // Prefer leading `@handle` tokens first so conversation routing order matches the message header.
+  const leadingBlockMatch = LEADING_MENTIONS_RE.exec(trimmed);
+  const leadingBlock = leadingBlockMatch?.[0] ?? "";
+  const knownByLower = new Map<string, string>();
+  for (const name of knownNames) knownByLower.set(name.toLowerCase(), name);
+  knownByLower.set("coordinator", knownByLower.get("coordinator") ?? "coordinator");
+
+  if (leadingBlock) {
+    for (const m of leadingBlock.matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*)/g)) {
+      const handle = m[1];
+      if (!handle) continue;
+      const lower = handle.toLowerCase();
+      if (lower === "all" || lower === "everyone" || lower === "team" || lower === "swarm") {
+        add("all");
+      } else {
+        add(knownByLower.get(lower) ?? handle);
+      }
+    }
+  }
+
+  if (recipients.length === 0) {
+    for (const name of knownByLower.values()) {
+      if (name.toLowerCase() === authorLower) continue;
+      if (swarmMentionPattern(name).test(trimmed)) {
+        add(name);
+      }
+    }
+  }
+  return recipients;
+}
+
+/** Formats an elapsed duration in compact form (`42s`, `7m 14s`, `1h 3m`). */
+export function formatDurationCompact(startMs: number | null, endMs: number | null): string | null {
+  if (startMs === null || endMs === null || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    return null;
+  }
+  const diffSec = Math.round((endMs - startMs) / 1000);
+  if (diffSec < 0 || diffSec > 7 * 86_400) return null;
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }

@@ -7,11 +7,16 @@ import {
   computePlanThreadProgress,
   computeSwarmProgress,
   extractMessageDateKey,
+  extractMessageRecipients,
+  extractMessageSummaryLine,
   formatBoardTime,
   formatDateDividerLabel,
+  formatDurationCompact,
   formatMemberStatusLabel,
   formatStepCount,
+  getLatestDoneSummaryForAgent,
   isSwarmLive,
+  resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
   stripLeadingTargetMention,
@@ -287,4 +292,55 @@ test("shortModelName, formatStepCount, stripLeadingTargetMention, and computePla
   );
   const group = { id: "g1", title: "UI & Curriculum", goal: null, tasks: ["ui-ux-auditor", "curriculum-auditor"] };
   assert.deepEqual(computePlanThreadProgress(group, tickets, membersByName), { done: 1, total: 2 });
+});
+
+test("resolveSwarmMemberDisplayState, extractMessageRecipients, extractMessageSummaryLine, and formatDurationCompact power Tasks and Feed views", () => {
+  const coord = member({ name: "coordinator", role: "coordinator", turnEnded: true });
+  const doneWorker = member({ name: "ui-ux-auditor", turnEnded: true });
+  const busyWorker = member({ name: "harness-workbench", turnEnded: false, activity: "Run check" });
+  const waitingWorker = member({ name: "opus-reviewer", turnEnded: true });
+  const tickets = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@ui-ux-auditor Audit UI", { kind: "brief", timeMs: 1_000 }),
+      msg(2, "coordinator", "@opus-reviewer Review findings", { kind: "brief", timeMs: 2_000 }),
+      msg(3, "ui-ux-auditor", "@coordinator [done] **W1 UI audit complete** on `dach-german`\nDetails below", {
+        timeMs: 435_000,
+      }),
+    ],
+    [coord, doneWorker, busyWorker, waitingWorker],
+  );
+
+  assert.equal(resolveSwarmMemberDisplayState(doneWorker, tickets), "done");
+  assert.equal(resolveSwarmMemberDisplayState(busyWorker, tickets), "working");
+  assert.equal(resolveSwarmMemberDisplayState(waitingWorker, tickets), "waiting");
+  assert.equal(resolveSwarmMemberDisplayState(coord, tickets), "waiting");
+
+  assert.equal(
+    getLatestDoneSummaryForAgent("ui-ux-auditor", tickets),
+    "W1 UI audit complete on dach-german",
+  );
+  assert.equal(getLatestDoneSummaryForAgent("opus-reviewer", tickets), null);
+
+  assert.deepEqual(
+    extractMessageRecipients("@coordinator [done] Finished", "ui-ux-auditor", ["coordinator", "ui-ux-auditor"]),
+    ["coordinator"],
+  );
+  assert.deepEqual(
+    extractMessageRecipients("@all @ui-ux-auditor sync now", "coordinator", ["coordinator", "ui-ux-auditor"]),
+    ["all", "ui-ux-auditor"],
+  );
+  assert.deepEqual(
+    extractMessageRecipients("Self mention @ui-ux-auditor ignored", "ui-ux-auditor", ["coordinator", "ui-ux-auditor"]),
+    [],
+  );
+
+  assert.equal(
+    extractMessageSummaryLine("@coordinator [done] ## **Headline** with `code`\nLine 2"),
+    "Headline with code",
+  );
+  assert.equal(formatDurationCompact(1_000, 43_000), "42s");
+  assert.equal(formatDurationCompact(1_000, 435_000), "7m 14s");
+  assert.equal(formatDurationCompact(0, 3_780_000), "1h 3m");
+  assert.equal(formatDurationCompact(5_000, 1_000), null);
+  assert.equal(formatDurationCompact(null, 1_000), null);
 });
