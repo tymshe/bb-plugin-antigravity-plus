@@ -133,9 +133,9 @@ test('restricted-full mode auto-approves sandbox escapes and denies subagents ev
       instructionMode: 'append',
       options: {
         permissionMode: 'full',
-        permissionScope: 'unrestricted',
-        approvalReviewer: 'user',
-        permissionEscalation: 'ask',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
         providerOptions: { autoApprove: false, promptOnSandboxEscape: true, subagentsDisabled: true },
       },
     },

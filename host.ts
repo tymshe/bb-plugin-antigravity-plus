@@ -8,7 +8,7 @@ import { jsonlOutput, presentModeControlMessage } from "./mode-controls.ts";
 import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
 import { createSubagentController } from "./subagents.ts";
-import { BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { BoundedMap, BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { readSwarmBoard, readSwarmScreenshot } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
@@ -434,9 +434,68 @@ export function closeOpenAssistantStream<Delta extends { kind?: string; channel?
 
 let openingIdentityThread: string | undefined;
 
+const POLICY_COMMIT_METHODS = new Set(["thread/start", "thread/resume", "thread/fork", "turn/start"]);
+interface PendingPolicyCommit {
+  readonly id: string | number;
+  previousSnapshot: ReturnType<typeof snapshotThreadPolicy>;
+}
+const pendingPolicyCommitsByThread = new Map<string, PendingPolicyCommit[]>();
+const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(512);
+
+function recordPendingPolicyCommit(
+  requestId: string | number,
+  threadId: string,
+  previousSnapshot: ReturnType<typeof snapshotThreadPolicy>,
+): void {
+  const existingThread = pendingPolicyThreadByRequestId.get(requestId);
+  if (existingThread !== undefined) settlePendingPolicyCommit(requestId, false);
+  let queue = pendingPolicyCommitsByThread.get(threadId);
+  if (!queue) {
+    queue = [];
+    pendingPolicyCommitsByThread.set(threadId, queue);
+  }
+  queue.push({ id: requestId, previousSnapshot });
+  pendingPolicyThreadByRequestId.set(requestId, threadId);
+}
+
+function settlePendingPolicyCommit(requestId: string | number, failed: boolean): void {
+  const threadId = pendingPolicyThreadByRequestId.get(requestId);
+  if (threadId === undefined) return;
+  pendingPolicyThreadByRequestId.delete(requestId);
+  const queue = pendingPolicyCommitsByThread.get(threadId);
+  if (!queue) return;
+  const index = queue.findIndex(entry => entry.id === requestId);
+  if (index === -1) return;
+  const [removed] = queue.splice(index, 1);
+  if (failed && removed) {
+    if (index < queue.length) {
+      queue[index]!.previousSnapshot = removed.previousSnapshot;
+    } else {
+      restoreThreadPolicy(removed.previousSnapshot);
+    }
+  }
+  if (queue.length === 0) pendingPolicyCommitsByThread.delete(threadId);
+}
+
+function clearPendingPolicyCommitsForThread(threadId: string): void {
+  const queue = pendingPolicyCommitsByThread.get(threadId);
+  if (!queue) return;
+  for (const entry of queue) pendingPolicyThreadByRequestId.delete(entry.id);
+  pendingPolicyCommitsByThread.delete(threadId);
+}
+
 function processBridgeOutputLine(line: string): string[] {
   let message;
   try { message = JSON.parse(line); } catch { return [line]; }
+
+  if (
+    message &&
+    !message.method &&
+    (typeof message.id === "string" || typeof message.id === "number") &&
+    ("result" in message || "error" in message)
+  ) {
+    settlePendingPolicyCommit(message.id, Boolean(message.error));
+  }
 
   const justOpened = openingIdentityThread;
   openingIdentityThread = message?.method === "thread/identity" && typeof message.params?.threadId === "string"
@@ -501,6 +560,7 @@ const hostThreadCollections = [
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
+  clearPendingPolicyCommitsForThread(threadId);
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
@@ -508,6 +568,8 @@ const hostThreadState: ThreadLifecycle = {
   onSessionEnded: clearHostThread,
   dispose() {
     for (const collection of hostThreadCollections) collection.clear();
+    pendingPolicyCommitsByThread.clear();
+    pendingPolicyThreadByRequestId.clear();
     unscopedSandboxEscapeIds.clear();
     openingIdentityThread = undefined;
   },
@@ -723,8 +785,16 @@ export const experimental_providerBridge = {
         return writeRequestError(sessionError);
       }
       policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
+      const trackAsyncPolicyRollback =
+        policySnapshot !== null &&
+        hasRequestId &&
+        typeof request?.method === "string" &&
+        POLICY_COMMIT_METHODS.has(request.method);
       preparedSubagent.commit();
       rememberHostThreadMetadata(defaults.parsed);
+      if (trackAsyncPolicyRollback && threadId !== undefined && policySnapshot !== null) {
+        recordPendingPolicyCommit(id, threadId, policySnapshot);
+      }
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
         enriched,
@@ -743,6 +813,7 @@ export const experimental_providerBridge = {
         if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
       }
     } catch (error) {
+      if (hasRequestId) settlePendingPolicyCommit(id, false);
       if (policySnapshot) restoreThreadPolicy(policySnapshot);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);

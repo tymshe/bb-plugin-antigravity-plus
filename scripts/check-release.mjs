@@ -560,14 +560,23 @@ for (const mod of shippedModules) {
   }
 }
 // Security boundary fitness check: pure auth, quota, and policy modules must never read file contents,
-// spawn subprocesses, or touch OS keychains.
+// spawn subprocesses, or touch OS keychains; pure no-I/O modules (quota-limit, subagents) must also
+// stay completely free of node:fs imports.
 const FORBIDDEN_AUTH_IMPORT_RE = /from\s+["'](?:node:)?child_process["']|["'](?:\/usr\/bin\/)?security["']/;
 const FORBIDDEN_AUTH_CALL_RE = /\b(readFileSync|readFile|openSync|createReadStream|execFile|execFileSync|execSync|spawn|spawnSync)\s*\(/;
+const FORBIDDEN_PURE_FS_IMPORT_RE = /(?:\bfrom|\bimport)\s*["'](?:node:)?fs(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?fs(?:\/promises)?["']\s*\)/;
 for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts", "subagents.ts"]) {
-  const srcNoComments = readUtf8(authMod).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  const srcNoComments = stripComments(readUtf8(authMod));
   const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
   if (forbidden) {
     fail(`${authMod} violates zero-credential/no-subprocess boundary (matched "${forbidden[0]}")`);
+  }
+}
+for (const pureMod of ["quota-limit.ts", "subagents.ts"]) {
+  const srcNoComments = stripComments(readUtf8(pureMod));
+  const fsImport = srcNoComments.match(FORBIDDEN_PURE_FS_IMPORT_RE);
+  if (fsImport) {
+    fail(`${pureMod} violates pure no-fs boundary (matched ${fsImport[0]})`);
   }
 }
 // Type-safety boundary fitness check (AGENTS.md): keep SDK-typed dialect, coexistence,

@@ -6,7 +6,6 @@ import {
   turnStartParamsSchema,
   turnSteerParamsSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 
 export const ANTIGRAVITY_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
   "invoke_subagent",
@@ -387,9 +386,10 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     // Never mutate the active turn's policy; reject steers that change approval or subagent settings.
     if (method === "turn/steer") {
       if (previousPolicy && !policiesMatch(previousPolicy, nextPolicy)) {
+        const safeOutbound = transformOutboundRequest(line, request, params, previousPolicy);
         return {
-          line,
-          parsed,
+          line: safeOutbound.line,
+          parsed: safeOutbound.parsed,
           providerSubagentsEnabled: previousPolicy.subagentsEnabled,
           ...(hasJsonRpcId(request.id)
             ? { policyError: { id: request.id, message: STEER_POLICY_CHANGE_ERROR } }
@@ -486,21 +486,20 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
   function interceptSubagentApprovalMessage(message: unknown): boolean {
     if (!options.replyToBridge) return false;
     const envelope = parseApprovalEnvelope(message);
-    if (!envelope) return false;
-    const policy = policies.get(envelope.threadId);
-    if (!policy || policy.subagentsEnabled || !isNativeSubagentSubject(envelope.subject)) return false;
-    if (envelope.availableDecisions.includes("deny")) {
+    if (!envelope || !isNativeSubagentSubject(envelope.subject)) return false;
+    const decision = decideApproval(message);
+    if (decision.kind === "deny") {
       options.replyToBridge(
         JSON.stringify({ jsonrpc: "2.0", id: envelope.id, result: { decision: "deny", grantedPermissions: null } }),
       );
       return true;
     }
-    if (policy.approvalMode.kind === "restricted-full") {
+    if (decision.kind === "deny-error") {
       options.replyToBridge(
         JSON.stringify({
           jsonrpc: "2.0",
           id: envelope.id,
-          error: { code: -32000, message: SUBAGENTS_DISABLED_ERROR },
+          error: { code: -32000, message: decision.message },
         }),
       );
       return true;
@@ -541,14 +540,3 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     },
   };
 }
-
-const defaultController = createSubagentController({
-  replyToBridge: line => queueMicrotask(() => experimental_acpProviderBridge.handleLine(line)),
-});
-export const rememberSubagentSetting = defaultController.rememberAndTransformRequest;
-export const transformSubagentRequest = defaultController.rememberAndTransformRequest;
-export const isSubagentsDisabled = defaultController.isSubagentsDisabled;
-export const usesRestrictedFullAccess = defaultController.usesRestrictedFullAccess;
-export const isSubagentApprovalForDisabledThread = defaultController.isSubagentApprovalForDisabledThread;
-export const interceptSubagentApproval = defaultController.interceptSubagentApproval;
-export const interceptSubagentApprovalMessage = defaultController.interceptSubagentApprovalMessage;

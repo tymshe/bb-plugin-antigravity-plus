@@ -139,7 +139,9 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
     const fullDisabledOptions = {
       ...params.options,
       permissionMode: 'full',
-      permissionEscalation: 'ask',
+      permissionScope: 'full',
+      approvalReviewer: null,
+      permissionEscalation: null,
       providerOptions: {
         ...params.options.providerOptions,
         autoApprove: false,
@@ -182,7 +184,7 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
     await waitFor(m => messages.indexOf(m) >= beforeEscape && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
     assert.equal(messages.slice(beforeEscape).some(m => m.method === 'interaction/request'), false);
 
-    // 3. A queued turn/steer that flips approval or subagent settings must be rejected without mutating the active turn's policy.
+    // 3. A competing turn/start rejected by the SDK mid-turn must roll back its policy commit so the active turn keeps its approval rules.
     const askOptions = {
       ...params.options,
       permissionMode: 'accept-edits',
@@ -204,6 +206,20 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
     });
     assert.ok(steerTurn.result, JSON.stringify(steerTurn));
     const pendingPrompt = await waitFor(m => messages.indexOf(m) >= beforeSteerTurn && m.method === 'interaction/request');
+
+    const competingTurn = await call('turn/start', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      clientRequestId: 'creq_23456789ff',
+      input: [{ type: 'text', text: 'competing turn' }],
+      options: {
+        ...askOptions,
+        providerOptions: { ...askOptions.providerOptions, autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false },
+      },
+    });
+    assert.ok(competingTurn.error, `competing turn/start while a turn is active must fail: ${JSON.stringify(competingTurn)}`);
+
+    // 4. After the rejected turn/start, a queued turn/steer with flipped settings is still rejected, while the active turn's original settings succeed.
     const changedSteer = await call('turn/steer', {
       threadId: 'thread',
       providerThreadId: started.result.providerThreadId,
@@ -212,13 +228,12 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
       input: [{ type: 'text', text: 'flip policy' }],
       options: {
         ...askOptions,
-        providerOptions: { ...askOptions.providerOptions, autoApprove: true, subagentsDisabled: false },
+        providerOptions: { ...askOptions.providerOptions, autoApprove: true, promptOnSandboxEscape: false, subagentsDisabled: false },
       },
     });
     assert.ok(changedSteer.error, `turn/steer changing policy must be rejected: ${JSON.stringify(changedSteer)}`);
     assert.match(changedSteer.error.message, /Permission or subagent settings changed/i);
 
-    // An unchanged turn/steer on the same active policy is still accepted.
     const sameSteer = await call('turn/steer', {
       threadId: 'thread',
       providerThreadId: started.result.providerThreadId,

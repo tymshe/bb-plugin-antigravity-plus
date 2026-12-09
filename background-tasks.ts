@@ -1,6 +1,6 @@
 import { openSync, closeSync, fstatSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from './runtime-primitives.ts';
+import { atomicWriteFile, BoundedMap, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from './runtime-primitives.ts';
 import { StringDecoder } from 'node:string_decoder';
 import {
   commandOutputText, extractEventOutputText, inferAntigravityToolName, isValidBackgroundTaskId, normalizeFileUri, parseAntigravityCommandOutput,
@@ -123,6 +123,7 @@ export function defaultBackgroundTaskStatePath(): string {
 }
 
 const MAX_TASK_STATE_BYTES = 1024 * 1024;
+const MAX_PENDING_TASK_WRITES = 512;
 const EMPTY_TASK_STATE_BYTES = Buffer.byteLength('{"version":1,"tasks":[]}\n', 'utf8');
 
 /** Loads and validates the state file. Missing or corrupt files degrade to an empty list; oversized or unreadable files fail closed so callers preserve disk state. */
@@ -305,7 +306,7 @@ export function createBackgroundTaskTracker(options: {
     ...(task.outputFile ? { outputFile: task.outputFile } : {}),
   });
   const recordKey = (record: PersistedBackgroundTask) => JSON.stringify([record.threadId, taskKey(record)]);
-  const pendingWrites = new Map<string, { record: PersistedBackgroundTask; remove: boolean }>();
+  const pendingWrites = new BoundedMap<string, { record: PersistedBackgroundTask; remove: boolean }>(MAX_PENDING_TASK_WRITES);
   function persistTasks(thread: string, tasks: BackgroundTask[], remove: boolean) {
     if (!persistPath) return;
     for (const task of tasks) {

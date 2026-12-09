@@ -105,9 +105,9 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
       instructionMode: 'append',
       options: {
         permissionMode: 'full',
-        permissionScope: 'unrestricted',
-        approvalReviewer: 'user',
-        permissionEscalation: 'ask',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
         providerOptions: { subagentsDisabled: true },
       },
     },
@@ -133,7 +133,9 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
       threadId: 'full-t',
       options: {
         permissionMode: 'full',
-        permissionEscalation: 'ask',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
         providerOptions: { subagentsDisabled: true },
       },
     },
@@ -150,7 +152,9 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
       threadId: 'full-t',
       options: {
         permissionMode: 'full',
-        permissionEscalation: 'ask',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
         providerOptions: { subagentsDisabled: false },
       },
     },
@@ -163,6 +167,24 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
   assert.equal(c.isSubagentsDisabled('full-t'), true);
   assert.equal(c.usesRestrictedFullAccess('full-t'), true);
 
+  // Even an id-less policy-changing steer keeps the previous restricted-full outbound downgrade.
+  const idlessSteer = c.prepareRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'turn/steer',
+    params: {
+      threadId: 'full-t',
+      options: {
+        permissionMode: 'full',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
+        providerOptions: { subagentsDisabled: false },
+      },
+    },
+  }));
+  assert.equal(idlessSteer.policyError, undefined);
+  assert.equal(idlessSteer.parsed.params.options.permissionMode, 'accept-edits');
+
   // thread/fork with Full access and subagentsDisabled also applies restricted-full to the child thread.
   const forked = c.rememberAndTransformRequest(JSON.stringify({
     jsonrpc: '2.0',
@@ -172,7 +194,9 @@ test('Full access with subagentsDisabled downgrades bridge options, preserves re
       threadId: 'child-t',
       options: {
         permissionMode: 'full',
-        permissionEscalation: 'ask',
+        permissionScope: 'full',
+        approvalReviewer: null,
+        permissionEscalation: null,
         providerOptions: { subagentsDisabled: true },
       },
     },

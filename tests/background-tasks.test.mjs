@@ -1000,21 +1000,28 @@ test(
   },
 );
 
-test('oversized background-tasks.json (> 1 MiB) is preserved untouched and writes never exceed 1 MiB', t => {
+test('oversized background-tasks.json (> 1 MiB) is rejected on read, preserved untouched, and writes never exceed 1 MiB', t => {
   const path = statePath(t);
-  const oversizedTask = {
+  // Build an oversized file out of individually small records so bypassing the read cap
+  // would load and reconcile them (making read-side enforcement directly observable).
+  const smallChunkTasks = Array.from({ length: 22 }, (_, i) => ({
     threadId: 'thr-big',
-    taskId: 'big-bg',
+    taskId: `big-bg-${i}`,
     taskType: 'local_bash',
-    description: 'x'.repeat(1_100_000),
-    parentToolCallId: 'tool-big',
+    description: 'x'.repeat(50_000),
+    parentToolCallId: `tool-big-${i}`,
     startedAt: Date.now(),
-  };
-  const originalRaw = `${JSON.stringify({ version: 1, tasks: [oversizedTask] })}\n`;
+  }));
+  const originalRaw = `${JSON.stringify({ version: 1, tasks: smallChunkTasks })}\n`;
   assert.ok(Buffer.byteLength(originalRaw, 'utf8') > 1024 * 1024);
   writeFileSync(path, originalRaw);
 
   const tr = tracker(t, { persistPath: path });
+  assert.deepEqual(
+    tr.handleInboundRequest({ method: 'thread/resume', params: { threadId: 'thr-big' } }),
+    [],
+    'oversized background-tasks.json must fail closed on read without reconciling records',
+  );
   tr.handleToolEventForThread('thr-small', command('small-bg'));
   tr.dispose();
   assert.equal(

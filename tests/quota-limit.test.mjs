@@ -317,6 +317,16 @@ test('item.textClose text supersedes streamed agentMessage chunks in both direct
   assert.equal(closedWithNotice.at(-1).status, 'failed');
   assert.equal(closedWithNotice.at(-2).errorInfo.category, 'rate-limit');
   assert.equal(closedWithNotice.at(-3).rateLimits.status, 'blocked');
+
+  // Empty close text must not erase a streamed quota notice.
+  const emptyCloseAfterNotice = tracker.processDeltas('t-empty-close', [
+    { kind: 'turn.open' },
+    { kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: NOTICE },
+    { ...close, text: '' },
+    boundary,
+  ]);
+  assert.equal(emptyCloseAfterNotice.at(-1).status, 'failed');
+  assert.equal(emptyCloseAfterNotice.at(-2).errorInfo.category, 'rate-limit');
 });
 
 test('the host bridge fails agy quota turns and leaves quota prose alone', { skip: process.platform === 'win32' }, async t => {
