@@ -181,3 +181,60 @@ test('Swarm board refreshes its target after the thread timeline changes', async
   assert.equal(identityReads, 2);
   assert.deepEqual(called.at(-1), { providerThreadId: 'replacement-session', hostId: 'agent-host' });
 });
+
+test('getSwarmScreenshot blocks non-antigravity-plus threads and forwards valid requests to readSwarmScreenshot', async () => {
+  const calls = [];
+  let handlers;
+  let currentProviderId = 'claude-code';
+  await plugin({
+    settings: { define() { return {}; } },
+    providers: { register() {} },
+    hosts: {
+      experimental_client() {
+        return {
+          async call(method, params, { hostId }) {
+            calls.push({ method, params, hostId });
+            return { found: true, dataUrl: 'data:image/png;base64,AA==', error: null };
+          },
+        };
+      },
+    },
+    rpc: {
+      register(_contract, registered) {
+        if (registered.getSwarmScreenshot) handlers = registered;
+      },
+      experimental_invalidate() {},
+    },
+    events: { on() {} },
+    sdk: {
+      threads: {
+        async get({ threadId }) {
+          return { thread: { id: threadId, providerId: currentProviderId }, environment: { hostId: 'host-1' } };
+        },
+        events: {
+          async list() {
+            return [{ data: { providerThreadId: '1665e07b-1a7f-4ab3-a2df-52beefe0097f' } }];
+          },
+        },
+      },
+    },
+  });
+
+  const context = { experimental_signal: new AbortController().signal };
+  const denied = await handlers.getSwarmScreenshot({ threadId: 'thr_other', screenshotId: '1:0' }, context);
+  assert.equal(denied.found, false);
+  assert.equal(denied.dataUrl, null);
+  assert.equal(calls.length, 0);
+
+  currentProviderId = 'antigravity-plus';
+  const allowed = await handlers.getSwarmScreenshot({ threadId: 'thr_agy', screenshotId: '2:1' }, context);
+  assert.equal(allowed.found, true);
+  assert.equal(allowed.dataUrl, 'data:image/png;base64,AA==');
+  assert.deepEqual(calls, [
+    {
+      method: 'readSwarmScreenshot',
+      params: { providerThreadId: '1665e07b-1a7f-4ab3-a2df-52beefe0097f', screenshotId: '2:1' },
+      hostId: 'host-1',
+    },
+  ]);
+});

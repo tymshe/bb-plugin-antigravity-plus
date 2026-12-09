@@ -147,6 +147,24 @@ export default async function antigravity(bb: BbPluginApi) {
           return emptySwarmBoardSnapshot(target.providerThreadId);
         }
       },
+      async getSwarmScreenshot({ threadId, screenshotId }, context) {
+        const target = await resolveThreadTarget(threadId, context.experimental_signal);
+        if (!target) {
+          return { found: false, dataUrl: null, error: "Swarm thread not found" };
+        }
+        try {
+          return await hostClient.call(
+            "readSwarmScreenshot",
+            { providerThreadId: target.providerThreadId, screenshotId },
+            { hostId: target.hostId, signal: context.experimental_signal },
+          );
+        } catch (error) {
+          bb.log?.debug?.(
+            `readSwarmScreenshot failed for ${threadId} (${screenshotId}): ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return { found: false, dataUrl: null, error: "Failed to load screenshot" };
+        }
+      },
     });
 
     bb.events?.on?.("experimental_thread.events", ({ thread }) => {

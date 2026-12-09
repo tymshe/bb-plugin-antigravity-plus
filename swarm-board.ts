@@ -1,20 +1,60 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { resolveAgyAppDataDir } from "./agy-fork.ts";
 import { resolveAntigravityProfileArgs } from "./cli.ts";
+import { BoundedMap } from "./runtime-primitives.ts";
 import {
+  SWARM_SCREENSHOT_ID_PATTERN,
   emptySwarmBoardSnapshot,
   type SwarmBoardSnapshot,
   type SwarmMember,
   type SwarmMessage,
   type SwarmPlan,
+  type SwarmScreenshot,
+  type SwarmScreenshotData,
+  type SwarmWorkstream,
 } from "./swarm-contract.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOCAL_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/;
+const SCREENSHOT_LINE_RE = /^Screenshot:\s*(.+?)(?:\s*\|\s*(.*))?$/i;
+const WAKE_NOTICE_ABORT_RE = /stopped due to (?:server restart|user force cancellation)/i;
+const WAKE_SYSTEM_MSG_RE = /\[swarm\]|\[board\]|\[bb message|\[bb system\]|Child thread updates|<USER_REQUEST>/i;
+
 const MAX_MESSAGES = 200;
+const MAX_SCREENSHOTS = 40;
 const MAX_MESSAGE_TEXT_CHARS = 8_000;
+const MAX_ERROR_TEXT_CHARS = 240;
 const MAX_JSON_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_VIEW_JSON_BYTES = 64 * 1024;
+const MAX_TRANSCRIPT_TAIL_BYTES = 128 * 1024;
+const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_CACHE = 256;
+
+const MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+const BOARD_ACTIVITY_LABELS: Readonly<Record<string, string>> = {
+  swarm_wait: "Waiting for posts",
+  read_board: "Reading the board",
+  post_message: "Posting to the board",
+};
 
 export interface ReadSwarmBoardOptions {
   appDataDir?: string;
@@ -23,10 +63,58 @@ export interface ReadSwarmBoardOptions {
   maxFileBytes?: number;
 }
 
+interface MemberLiveInfo {
+  activity: string | null;
+  activityKind: "tool" | "thinking" | null;
+  steps: number | null;
+  turnEnded: boolean | null;
+  lastError: string | null;
+  lastActiveAtMs: number | null;
+}
+
+interface ParsedMemberEntry {
+  member: SwarmMember;
+  conversationId: string | null;
+}
+
+interface ExtractedScreenshot {
+  publicItem: SwarmScreenshot;
+  rawPath: string;
+}
+
+interface CachedTranscriptEntry {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  info: MemberLiveInfo;
+}
+
+const EMPTY_LIVE_INFO: MemberLiveInfo = {
+  activity: null,
+  activityKind: null,
+  steps: null,
+  turnEnded: null,
+  lastError: null,
+  lastActiveAtMs: null,
+};
+
+const transcriptInfoCache = new BoundedMap<string, CachedTranscriptEntry>(MAX_TRANSCRIPT_CACHE);
+
 export function resolveSwarmAppDataDir(options?: ReadSwarmBoardOptions): string {
   if (options?.appDataDir) return options.appDataDir;
   const env = options?.env ?? process.env;
   return resolveAgyAppDataDir(resolveAntigravityProfileArgs(env), options?.home ?? homedir());
+}
+
+function readExactBytes(fd: number, size: number, position: number): Buffer {
+  const buf = Buffer.allocUnsafe(size);
+  let offset = 0;
+  while (offset < size) {
+    const bytesRead = readSync(fd, buf, offset, size - offset, position + offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  return offset === size ? buf : buf.subarray(0, offset);
 }
 
 /** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
@@ -35,11 +123,9 @@ function readBoundedJsonText(path: string, maxBytes: number): string | null {
   let fd: number | null = null;
   try {
     fd = openSync(path, "r");
-    const size = fstatSync(fd).size;
-    if (size === 0 || size > maxBytes) return null;
-    const buf = Buffer.allocUnsafe(size);
-    const bytesRead = readSync(fd, buf, 0, size, 0);
-    return buf.subarray(0, bytesRead).toString("utf8");
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > maxBytes) return null;
+    return readExactBytes(fd, st.size, 0).toString("utf8");
   } catch {
     return null;
   } finally {
@@ -50,24 +136,28 @@ function readBoundedJsonText(path: string, maxBytes: number): string | null {
 }
 
 /** Reads at most the trailing maxBytes of an NDJSON file without loading larger files into memory. */
-function readBoundedTailLines(path: string, maxBytes: number): { text: string; tailTruncated: boolean } | null {
+function readBoundedTailLines(
+  path: string,
+  maxBytes: number,
+): { text: string; tailTruncated: boolean; size: number; mtimeMs: number; ctimeMs: number } | null {
   if (!existsSync(path)) return null;
   let fd: number | null = null;
   try {
     fd = openSync(path, "r");
-    const size = fstatSync(fd).size;
-    if (size === 0) return { text: "", tailTruncated: false };
-    const start = Math.max(0, size - maxBytes);
-    const toRead = size - start;
-    const buf = Buffer.allocUnsafe(toRead);
-    const bytesRead = readSync(fd, buf, 0, toRead, start);
-    let text = buf.subarray(0, bytesRead).toString("utf8");
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    if (st.size === 0) {
+      return { text: "", tailTruncated: false, size: 0, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+    }
+    const start = Math.max(0, st.size - maxBytes);
+    const toRead = st.size - start;
+    let text = readExactBytes(fd, toRead, start).toString("utf8");
     const tailTruncated = start > 0;
     if (tailTruncated) {
       const firstNewline = text.indexOf("\n");
       text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
     }
-    return { text, tailTruncated };
+    return { text, tailTruncated, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
   } catch {
     return null;
   } finally {
@@ -77,13 +167,15 @@ function readBoundedTailLines(path: string, maxBytes: number): { text: string; t
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -95,60 +187,286 @@ function nonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function parseMembers(raw: Record<string, unknown> | null): { title: string | null; members: SwarmMember[] } {
-  if (!raw) return { title: null, members: [] };
+export function parseTimestampMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const localMatch = LOCAL_TIMESTAMP_RE.exec(trimmed);
+  if (localMatch) {
+    const dt = new Date(
+      Number(localMatch[1]),
+      Number(localMatch[2]) - 1,
+      Number(localMatch[3]),
+      Number(localMatch[4]),
+      Number(localMatch[5]),
+      Number(localMatch[6]),
+    );
+    const ms = dt.getTime();
+    return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : null;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
+}
+
+function cleanActivityLine(value: string, maxLen = 88): string {
+  const cleaned = value
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3).trimEnd()}...` : cleaned;
+}
+
+function unquoteArg(val: unknown): string {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const decoded: unknown = JSON.parse(trimmed);
+      return typeof decoded === "string" ? decoded : String(decoded);
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function describeToolCallStep(tc: Record<string, unknown>): string {
+  const name = typeof tc.name === "string" ? tc.name : "";
+  if (!name) return "";
+  if (BOARD_ACTIVITY_LABELS[name]) return BOARD_ACTIVITY_LABELS[name];
+  const args = isPlainRecord(tc.args) ? tc.args : {};
+  const summary = unquoteArg(args.toolSummary) || unquoteArg(args.toolAction);
+  if (summary) return cleanActivityLine(summary);
+  if (name === "call_mcp_tool") {
+    const toolName = unquoteArg(args.ToolName);
+    if (toolName) return cleanActivityLine(`MCP ${toolName}`);
+  }
+  const pathArg = unquoteArg(args.Path || args.AbsolutePath || args.TargetFile);
+  if (pathArg) {
+    const verb =
+      name === "read_file" ? "Read" : name === "write_file" ? "Write" : name === "edit_file" ? "Edit" : "";
+    if (verb) return cleanActivityLine(`${verb} ${basename(pathArg)}`);
+  }
+  if ((name === "code_search" || name === "grep_search") && args.Query) {
+    return cleanActivityLine(`Search ${unquoteArg(args.Query)}`);
+  }
+  if (name === "swarm" && args.action) {
+    return cleanActivityLine(`swarm ${unquoteArg(args.action)} ${unquoteArg(args.name)}`);
+  }
+  return cleanActivityLine(name);
+}
+
+function extractThinkingHeading(thinking: unknown): string {
+  if (typeof thinking !== "string") return "";
+  const matches = [...thinking.matchAll(/(?:^|\n)\s*\*\*([^*\n]{3,96})\*\*\s*(?=\n|$)/g)];
+  const last = matches.length > 0 ? matches[matches.length - 1]?.[1] : undefined;
+  return last ? cleanActivityLine(last) : "";
+}
+
+function isWakeSystemMessage(content: unknown): boolean {
+  if (typeof content !== "string" || content.trim().length === 0) return false;
+  if (WAKE_NOTICE_ABORT_RE.test(content)) return false;
+  return WAKE_SYSTEM_MSG_RE.test(content);
+}
+
+function readMemberLiveInfo(appDataDir: string, conversationId: string | null): MemberLiveInfo {
+  if (!conversationId || !UUID_PATTERN.test(conversationId)) return EMPTY_LIVE_INFO;
+  const transcriptFile = join(appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+  let stSize = -1;
+  let stMtimeMs = -1;
+  let stCtimeMs = -1;
+  try {
+    const st = statSync(transcriptFile);
+    if (!st.isFile()) return EMPTY_LIVE_INFO;
+    stSize = st.size;
+    stMtimeMs = st.mtimeMs;
+    stCtimeMs = st.ctimeMs;
+    const cached = transcriptInfoCache.get(transcriptFile);
+    if (cached && cached.size === stSize && cached.mtimeMs === stMtimeMs && cached.ctimeMs === stCtimeMs) {
+      transcriptInfoCache.touch(transcriptFile);
+      return cached.info;
+    }
+  } catch {
+    transcriptInfoCache.delete(transcriptFile);
+    return EMPTY_LIVE_INFO;
+  }
+
+  const tail = readBoundedTailLines(transcriptFile, MAX_TRANSCRIPT_TAIL_BYTES);
+  if (!tail) return EMPTY_LIVE_INFO;
+  const lines = tail.text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return EMPTY_LIVE_INFO;
+
+  let steps: number | null = lines.length;
+  let activity: string | null = null;
+  let activityKind: "tool" | "thinking" | null = null;
+  let lastError: string | null = null;
+  let lastActiveAtMs: number | null = null;
+  let checkedLast = false;
+  let resultsCount = 0;
+  let hasRunningGeneric = false;
+  let resolvedTurnEnded: boolean | null = null;
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    let step: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(lines[i]!);
+      if (!isPlainRecord(parsed)) continue;
+      step = parsed;
+    } catch {
+      continue;
+    }
+
+    if (lastActiveAtMs === null) {
+      const ts = parseTimestampMs(nonEmptyString(step.created_at));
+      if (ts !== null) lastActiveAtMs = ts;
+    }
+
+    if (!checkedLast) {
+      checkedLast = true;
+      if (typeof step.step_index === "number" && Number.isFinite(step.step_index) && step.step_index >= 0) {
+        steps = Math.max(lines.length, Math.floor(step.step_index) + 1 + (lines.length - 1 - i));
+      }
+      if (step.type === "ERROR_MESSAGE" || step.status === "ERROR") {
+        const rawErr = nonEmptyString(step.error) ?? nonEmptyString(step.content) ?? "Step error";
+        lastError = cleanActivityLine(rawErr, MAX_ERROR_TEXT_CHARS);
+      }
+    }
+
+    if (step.type === "GENERIC") {
+      resultsCount += 1;
+      if (resolvedTurnEnded === null && step.status === "RUNNING") {
+        hasRunningGeneric = true;
+      }
+      continue;
+    }
+    if (step.type === "SYSTEM_MESSAGE") {
+      if (resolvedTurnEnded === null && isWakeSystemMessage(step.content)) {
+        resolvedTurnEnded = false;
+        if (!activity) {
+          activity = "Thinking...";
+          activityKind = "thinking";
+        }
+        break;
+      }
+      continue;
+    }
+    if (step.type === "USER_INPUT") {
+      if (resolvedTurnEnded === null) resolvedTurnEnded = false;
+      if (!activity) {
+        activity = "Thinking...";
+        activityKind = "thinking";
+      }
+      break;
+    }
+    if (step.type !== "PLANNER_RESPONSE") continue;
+
+    const calls = Array.isArray(step.tool_calls)
+      ? step.tool_calls.filter((item): item is Record<string, unknown> => isPlainRecord(item))
+      : [];
+    if (resolvedTurnEnded === null) {
+      if (step.status === "CANCELED") {
+        resolvedTurnEnded = true;
+      } else if (step.status === "RUNNING" || step.status === "IN_PROGRESS") {
+        resolvedTurnEnded = false;
+      } else if (calls.length === 0) {
+        resolvedTurnEnded = resultsCount === 0;
+      } else {
+        const hasWait = calls.some((c) => c.name === "swarm_wait");
+        resolvedTurnEnded = hasWait && resultsCount >= calls.length && !hasRunningGeneric;
+      }
+    }
+
+    if (!activity) {
+      if (calls.some((c) => c.name === "swarm_wait")) break;
+      const labeled = [...calls].reverse().find((c) => describeToolCallStep(c));
+      const toolLabel = labeled ? describeToolCallStep(labeled) : "";
+      if (toolLabel) {
+        activity = toolLabel;
+        activityKind = "tool";
+        break;
+      }
+      const heading = extractThinkingHeading(step.thinking);
+      if (heading) {
+        activity = heading;
+        activityKind = "thinking";
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+
+  const info: MemberLiveInfo = {
+    activity,
+    activityKind,
+    steps,
+    turnEnded: resolvedTurnEnded,
+    lastError,
+    lastActiveAtMs,
+  };
+  transcriptInfoCache.set(transcriptFile, {
+    size: tail.size,
+    mtimeMs: tail.mtimeMs,
+    ctimeMs: tail.ctimeMs,
+    info,
+  });
+  return info;
+}
+
+function parseMembers(raw: Record<string, unknown> | null): { title: string | null; entries: ParsedMemberEntry[] } {
+  if (!raw) return { title: null, entries: [] };
   const title = nonEmptyString(raw.title);
-  const membersMap =
-    raw.members && typeof raw.members === "object" && !Array.isArray(raw.members)
-      ? (raw.members as Record<string, unknown>)
-      : null;
-  if (!membersMap) return { title, members: [] };
+  const membersMap = isPlainRecord(raw.members) ? raw.members : null;
+  if (!membersMap) return { title, entries: [] };
 
-  const members: SwarmMember[] = [];
+  const entries: ParsedMemberEntry[] = [];
   for (const [name, entry] of Object.entries(membersMap)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const obj = entry as Record<string, unknown>;
-    const role = nonEmptyString(obj.role) ?? (name === "coordinator" ? "coordinator" : "worker");
-    const phase = nonEmptyString(obj.phase) ?? nonEmptyString(obj.desired_state) ?? "UNKNOWN";
-    const model = nonEmptyString(obj.applied_model) ?? nonEmptyString(obj.model) ?? nonEmptyString(obj.desired_model);
-    const workspaceMode = nonEmptyString(obj.workspace_mode);
-    const killed = obj.killed === true;
+    if (!isPlainRecord(entry)) continue;
+    const role = nonEmptyString(entry.role) ?? (name === "coordinator" ? "coordinator" : "worker");
+    const phase = nonEmptyString(entry.phase) ?? nonEmptyString(entry.desired_state) ?? "UNKNOWN";
+    const wakeMode = nonEmptyString(entry.wake_mode);
+    const model = nonEmptyString(entry.applied_model) ?? nonEmptyString(entry.model) ?? nonEmptyString(entry.desired_model);
+    const workspaceMode = nonEmptyString(entry.workspace_mode);
+    const killed = entry.killed === true;
     const lastReadSeq =
-      typeof obj.last_read_seq === "number" && Number.isInteger(obj.last_read_seq) ? obj.last_read_seq : null;
+      typeof entry.last_read_seq === "number" && Number.isInteger(entry.last_read_seq) ? entry.last_read_seq : null;
+    const conversationId = nonEmptyString(entry.conversation_id);
 
-    members.push({
-      name,
-      role,
-      phase,
-      model,
-      workspaceMode,
-      killed,
-      lastReadSeq,
+    entries.push({
+      conversationId,
+      member: {
+        name,
+        role,
+        phase,
+        wakeMode,
+        model,
+        workspaceMode,
+        killed,
+        lastReadSeq,
+        ...EMPTY_LIVE_INFO,
+      },
     });
   }
 
-  members.sort((a, b) => {
-    if (a.role === "coordinator" && b.role !== "coordinator") return -1;
-    if (b.role === "coordinator" && a.role !== "coordinator") return 1;
-    if (a.killed !== b.killed) return a.killed ? 1 : -1;
-    return a.name.localeCompare(b.name);
+  entries.sort((a, b) => {
+    if (a.member.role === "coordinator" && b.member.role !== "coordinator") return -1;
+    if (b.member.role === "coordinator" && a.member.role !== "coordinator") return 1;
+    if (a.member.killed !== b.member.killed) return a.member.killed ? 1 : -1;
+    return a.member.name.localeCompare(b.member.name);
   });
 
-  return { title, members };
+  return { title, entries };
 }
 
 function parsePlan(raw: Record<string, unknown> | null): SwarmPlan | null {
   if (!raw) return null;
-  const goalObj =
-    raw.goal && typeof raw.goal === "object" && !Array.isArray(raw.goal)
-      ? (raw.goal as Record<string, unknown>)
-      : null;
+  const goalObj = isPlainRecord(raw.goal) ? raw.goal : null;
   const goalTitle = nonEmptyString(goalObj?.title);
   const goalLine = nonEmptyString(goalObj?.line);
 
   const tasks: Record<string, string> = {};
-  if (raw.tasks && typeof raw.tasks === "object" && !Array.isArray(raw.tasks)) {
-    for (const [key, value] of Object.entries(raw.tasks as Record<string, unknown>)) {
+  if (isPlainRecord(raw.tasks)) {
+    for (const [key, value] of Object.entries(raw.tasks)) {
       const text = nonEmptyString(value);
       if (text) tasks[key] = text;
     }
@@ -157,18 +475,17 @@ function parsePlan(raw: Record<string, unknown> | null): SwarmPlan | null {
   const threads: SwarmPlan["threads"] = [];
   if (Array.isArray(raw.threads)) {
     for (const item of raw.threads) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const obj = item as Record<string, unknown>;
-      const id = nonEmptyString(obj.id);
-      const title = nonEmptyString(obj.title);
+      if (!isPlainRecord(item)) continue;
+      const id = nonEmptyString(item.id);
+      const title = nonEmptyString(item.title);
       if (!id || !title) continue;
-      const taskList = Array.isArray(obj.tasks)
-        ? obj.tasks.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      const taskList = Array.isArray(item.tasks)
+        ? item.tasks.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
         : [];
       threads.push({
         id,
         title,
-        goal: nonEmptyString(obj.goal),
+        goal: nonEmptyString(item.goal),
         tasks: taskList,
       });
     }
@@ -180,10 +497,82 @@ function parsePlan(raw: Record<string, unknown> | null): SwarmPlan | null {
   return { goalTitle, goalLine, tasks, threads };
 }
 
+function parseViewJson(
+  swarmDir: string,
+  maxBytes: number,
+): { headline: string | null; workstreams: SwarmWorkstream[] } {
+  const raw = parseJsonObject(readBoundedJsonText(join(swarmDir, "view.json"), Math.min(maxBytes, MAX_VIEW_JSON_BYTES)));
+  if (!raw) return { headline: null, workstreams: [] };
+  const headline = nonEmptyString(raw.headline);
+  const workstreams: SwarmWorkstream[] = [];
+  if (Array.isArray(raw.workstreams)) {
+    for (const ws of raw.workstreams.slice(0, 64)) {
+      if (!isPlainRecord(ws)) continue;
+      const id = nonEmptyString(ws.id) ?? nonEmptyString(ws.title);
+      const title = nonEmptyString(ws.title);
+      if (!id || !title) continue;
+      const owners = Array.isArray(ws.owners)
+        ? ws.owners.filter((owner): owner is string => typeof owner === "string" && owner.trim().length > 0)
+        : [];
+      workstreams.push({
+        id,
+        title,
+        owners,
+        state: nonEmptyString(ws.state) ?? "active",
+        note: nonEmptyString(ws.note),
+      });
+    }
+  }
+  return { headline, workstreams };
+}
+
+function normalizeScreenshotPath(raw: string): string {
+  const unwrapped = raw.trim().replace(/^`+|`+$/g, "").trim();
+  if (/^file:\/\//i.test(unwrapped)) {
+    try {
+      return fileURLToPath(unwrapped);
+    } catch {
+      return "";
+    }
+  }
+  return unwrapped;
+}
+
+function extractBoardScreenshots(messages: readonly SwarmMessage[]): ExtractedScreenshot[] {
+  const extracted: ExtractedScreenshot[] = [];
+  for (const msg of messages) {
+    const lines = msg.text.split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+      const match = SCREENSHOT_LINE_RE.exec(lines[lineIdx]!.trim());
+      if (!match) continue;
+      const rawPath = normalizeScreenshotPath(match[1] ?? "");
+      if (!rawPath) continue;
+      const fileName = basename(rawPath) || "screenshot";
+      extracted.push({
+        rawPath,
+        publicItem: {
+          id: `${msg.seq}:${lineIdx}`,
+          seq: msg.seq,
+          agent: msg.agent,
+          caption: nonEmptyString(match[2]),
+          fileName,
+          time: msg.time,
+        },
+      });
+    }
+  }
+  return extracted.length > MAX_SCREENSHOTS ? extracted.slice(-MAX_SCREENSHOTS) : extracted;
+}
+
 function parseBoardMessages(
   raw: { text: string; tailTruncated: boolean } | null,
-): { messages: SwarmMessage[]; totalMessages: number; truncated: boolean } {
-  if (!raw) return { messages: [], totalMessages: 0, truncated: false };
+): {
+  messages: SwarmMessage[];
+  screenshots: ExtractedScreenshot[];
+  totalMessages: number;
+  truncated: boolean;
+} {
+  if (!raw) return { messages: [], screenshots: [], totalMessages: 0, truncated: false };
   const parsed: SwarmMessage[] = [];
   let fallbackSeq = 0;
 
@@ -192,26 +581,28 @@ function parseBoardMessages(
     if (!trimmed) continue;
     let obj: Record<string, unknown>;
     try {
-      const candidate = JSON.parse(trimmed);
-      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-      obj = candidate as Record<string, unknown>;
+      const candidate: unknown = JSON.parse(trimmed);
+      if (!isPlainRecord(candidate)) continue;
+      obj = candidate;
     } catch {
       // Ignore partial or malformed lines written concurrently by agy.
       continue;
     }
     fallbackSeq += 1;
-    const seq = typeof obj.seq === "number" && Number.isInteger(obj.seq) ? obj.seq : fallbackSeq;
+    const seq = typeof obj.seq === "number" && Number.isInteger(obj.seq) && obj.seq >= 0 ? obj.seq : fallbackSeq;
     const agent = nonEmptyString(obj.agent) ?? "unknown";
     const rawText = typeof obj.text === "string" ? obj.text : "";
     const text =
       rawText.length > MAX_MESSAGE_TEXT_CHARS
         ? `${rawText.slice(0, MAX_MESSAGE_TEXT_CHARS - 3)}...`
         : rawText;
+    const time = nonEmptyString(obj.time);
     parsed.push({
       seq,
       agent,
       text,
-      time: nonEmptyString(obj.time),
+      time,
+      timeMs: parseTimestampMs(time),
       kind: nonEmptyString(obj.kind),
       channel: nonEmptyString(obj.channel),
     });
@@ -220,7 +611,40 @@ function parseBoardMessages(
   const totalMessages = parsed.length;
   const truncated = raw.tailTruncated || totalMessages > MAX_MESSAGES;
   const messages = totalMessages > MAX_MESSAGES ? parsed.slice(-MAX_MESSAGES) : parsed;
-  return { messages, totalMessages, truncated };
+  const screenshots = extractBoardScreenshots(messages);
+  return { messages, screenshots, totalMessages, truncated };
+}
+
+function matchesImageMagic(buf: Buffer, mimeType: string): boolean {
+  switch (mimeType) {
+    case "image/png":
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case "image/jpeg":
+      return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case "image/gif": {
+      if (buf.length < 6) return false;
+      const header = buf.subarray(0, 6).toString("ascii");
+      return header === "GIF87a" || header === "GIF89a";
+    }
+    case "image/webp":
+      return (
+        buf.length >= 12 &&
+        buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+        buf.subarray(8, 12).toString("ascii") === "WEBP"
+      );
+    default:
+      return false;
+  }
 }
 
 export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoardOptions): SwarmBoardSnapshot {
@@ -246,9 +670,18 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
     return emptySwarmBoardSnapshot(trimmedId);
   }
 
-  const { title, members } = parseMembers(membersRaw);
-  const { messages, totalMessages, truncated } = parseBoardMessages(boardRaw);
+  const { title, entries } = parseMembers(membersRaw);
+  const members: SwarmMember[] = entries.map(({ member, conversationId }) => {
+    if (member.killed || member.phase.toLowerCase() === "killed") return member;
+    const liveConversationId = conversationId ?? (member.role === "coordinator" ? trimmedId : null);
+    return {
+      ...member,
+      ...readMemberLiveInfo(appDataDir, liveConversationId),
+    };
+  });
+  const { messages, screenshots, totalMessages, truncated } = parseBoardMessages(boardRaw);
   const plan = parsePlan(planRaw);
+  const { headline, workstreams } = parseViewJson(swarmDir, maxBytes);
 
   return {
     exists: true,
@@ -256,10 +689,123 @@ export function readSwarmBoard(providerThreadId: string, options?: ReadSwarmBoar
     title,
     swarmId: nonEmptyString(swarmRaw?.swarm_id) ?? trimmedId,
     createdAt: nonEmptyString(swarmRaw?.created_at),
+    headline,
     plan,
+    workstreams,
     members,
     messages,
+    screenshots: screenshots.map((item) => item.publicItem),
     totalMessages,
     truncated,
   };
+}
+
+export function readSwarmScreenshot(
+  providerThreadId: string,
+  screenshotId: string,
+  options?: ReadSwarmBoardOptions,
+): SwarmScreenshotData {
+  const trimmedId = providerThreadId.trim();
+  if (!UUID_PATTERN.test(trimmedId) || !SWARM_SCREENSHOT_ID_PATTERN.test(screenshotId)) {
+    return { found: false, dataUrl: null, error: "Invalid swarm screenshot request" };
+  }
+
+  const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
+  const appDataDir = resolveSwarmAppDataDir(options);
+  const swarmDir = join(appDataDir, "brain", trimmedId, ".system_generated", "swarm");
+  if (!existsSync(swarmDir)) {
+    return { found: false, dataUrl: null, error: "Swarm directory not found" };
+  }
+
+  const boardRaw = readBoundedTailLines(join(swarmDir, "board.jsonl"), maxBytes);
+  const { screenshots } = parseBoardMessages(boardRaw);
+  const matched = screenshots.find((item) => item.publicItem.id === screenshotId);
+  if (!matched) {
+    return { found: false, dataUrl: null, error: "Screenshot not found on swarm board" };
+  }
+
+  if (!isAbsolute(matched.rawPath)) {
+    return { found: false, dataUrl: null, error: "Screenshot path must be absolute" };
+  }
+
+  // Restrict readable image paths strictly to this swarm's coordinator and member conversation dirs.
+  const allowedIds = new Set<string>([trimmedId]);
+  const membersRaw = parseJsonObject(readBoundedJsonText(join(swarmDir, "members.json"), maxBytes));
+  const { entries } = parseMembers(membersRaw);
+  for (const { conversationId } of entries) {
+    if (conversationId && UUID_PATTERN.test(conversationId)) {
+      allowedIds.add(conversationId);
+    }
+  }
+
+  const allowedRoots: string[] = [];
+  for (const convId of allowedIds) {
+    const candidateRoot = join(appDataDir, "brain", convId);
+    if (!existsSync(candidateRoot)) continue;
+    try {
+      allowedRoots.push(realpathSync(candidateRoot));
+    } catch {
+      // Ignore unreadable member directories.
+    }
+  }
+  if (allowedRoots.length === 0) {
+    return { found: false, dataUrl: null, error: "Swarm conversation directory unavailable" };
+  }
+
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = realpathSync(resolve(matched.rawPath));
+  } catch {
+    return { found: false, dataUrl: null, error: "Screenshot file not found" };
+  }
+
+  const isInsideSwarm = allowedRoots.some((root) => {
+    const rel = relative(root, resolvedTarget);
+    return rel.length > 0 && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
+  });
+  if (!isInsideSwarm) {
+    return {
+      found: false,
+      dataUrl: null,
+      error: "Screenshot path is outside this swarm's conversation directories",
+    };
+  }
+
+  const ext = extname(resolvedTarget).toLowerCase();
+  const mimeType = MIME_BY_EXT[ext];
+  if (!mimeType) {
+    return { found: false, dataUrl: null, error: "Unsupported image extension" };
+  }
+
+  const openFlags =
+    process.platform === "win32" || typeof constants.O_NOFOLLOW !== "number"
+      ? constants.O_RDONLY
+      : constants.O_RDONLY | constants.O_NOFOLLOW;
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(resolvedTarget, openFlags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { found: false, dataUrl: null, error: "Screenshot target is not a regular file" };
+    }
+    if (st.size === 0 || st.size > MAX_SCREENSHOT_BYTES) {
+      return { found: false, dataUrl: null, error: "Screenshot exceeds size limit" };
+    }
+    const buf = readExactBytes(fd, st.size, 0);
+    if (buf.byteLength !== st.size || !matchesImageMagic(buf, mimeType)) {
+      return { found: false, dataUrl: null, error: "File does not match expected image format" };
+    }
+    return {
+      found: true,
+      dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+      error: null,
+    };
+  } catch {
+    return { found: false, dataUrl: null, error: "Failed to read screenshot" };
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
