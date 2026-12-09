@@ -33,10 +33,13 @@ import {
 } from "./swarm-contract.ts";
 import {
   buildBoardTickets,
+  buildSwarmFilterGroups,
   classifyBoardTicketStatus,
   classifyMessageTag,
   computePlanThreadProgress,
   computeSwarmProgress,
+  computeSwarmWaterfall,
+  countPostsByAgent,
   extractMessageDateKey,
   extractMessageRecipients,
   extractMessageSummaryLine,
@@ -45,19 +48,26 @@ import {
   formatDurationCompact,
   formatMemberStatusLabel,
   formatStepCount,
+  formatSwarmHeaderSummary,
   getLatestDoneSummaryForAgent,
+  hasMultipleDates,
   isDoneStatusMessage,
   isSwarmLive,
+  partitionSwarmWorkers,
   resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
+  sortSwarmWorkersByPriority,
   stripLeadingDoneTag,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
   type SwarmBoardTicket,
+  type SwarmFilterGroup,
   type SwarmMemberDisplayState,
   type SwarmMessageTagKind,
   type SwarmTicketStatus,
+  type SwarmWaterfallBar,
+  type SwarmWaterfallModel,
 } from "./swarm-view.ts";
 import {
   ANTIGRAVITY_PROVIDER_ID,
@@ -525,18 +535,28 @@ function SwarmBoardTicketCard({
     );
   }
 
+  const task = ticket.task;
   const targetMember = ticket.targetAgent ? membersByName.get(ticket.targetAgent) : undefined;
   const targetState = targetMember ? resolveSwarmMemberState(targetMember) : null;
   const hasReplies = ticket.replies.length > 0;
-  const briefContent = stripLeadingTargetMention(ticket.task.text, ticket.targetAgent);
-  const briefSummary = extractMessageSummaryLine(ticket.task.text, {
+  const briefContent = stripLeadingTargetMention(task.text, ticket.targetAgent);
+  const briefSummary = extractMessageSummaryLine(task.text, {
     stripTarget: ticket.targetAgent,
     maxLen: 120,
   });
-  const latestReply = hasReplies ? ticket.replies[ticket.replies.length - 1] : null;
-  const doneReply = ticket.replies.find((reply) => isDoneStatusMessage(reply)) ?? latestReply;
-  const durationLabel = formatDurationCompact(ticket.task.timeMs, doneReply?.timeMs ?? null);
+  const doneReply = ticket.replies.find((reply) => isDoneStatusMessage(reply)) ?? null;
+  const primaryReply =
+    hasReplies
+      ? doneReply &&
+        (!ticket.targetAgent || doneReply.agent.toLowerCase() === ticket.targetAgent.toLowerCase())
+        ? doneReply
+        : ticket.replies[0]!
+      : null;
+  const extraReplies = primaryReply ? ticket.replies.filter((reply) => reply !== primaryReply) : [];
+  const durationLabel = formatDurationCompact(task.timeMs, (doneReply ?? primaryReply)?.timeMs ?? null);
   const formattedTargetSteps = formatStepCount(targetMember?.steps ?? null);
+  const isPeerTask = task.agent.toLowerCase() !== "coordinator";
+  const shortBriefTime = formatBoardTime(task.time);
 
   const cardBorder =
     targetState === "error"
@@ -547,146 +567,255 @@ function SwarmBoardTicketCard({
           ? "border-emerald-500/40 bg-card"
           : "border-border bg-card";
 
-  return (
-    <article className={`min-w-0 overflow-x-hidden rounded-md border p-2.5 text-xs ${cardBorder}`}>
-      {/* Ticket Status Bar */}
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          {status === "done" ? (
-            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-              <span>✓</span>
-              <span>Done</span>
-            </span>
-          ) : targetState === "error" ? (
-            <span className="inline-flex items-center gap-1 rounded border border-destructive/35 bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
-              <span>!</span>
-              <span>Error</span>
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1 rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+  const statusBadge =
+    status === "done" ? (
+      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+        <span>✓</span>
+        <span>Done</span>
+      </span>
+    ) : targetState === "error" ? (
+      <span className="inline-flex items-center gap-1 rounded border border-destructive/35 bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
+        <span>!</span>
+        <span>Error</span>
+      </span>
+    ) : (
+      <span className="inline-flex items-center gap-1 rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            targetState ? memberStateDotClass(targetState) : "bg-amber-500/85"
+          }`}
+        />
+        <span>{targetState === "working" || targetState === "thinking" ? "Working" : "Active"}</span>
+      </span>
+    );
+
+  if (primaryReply) {
+    const primaryRecipients = extractMessageRecipients(primaryReply.text, primaryReply.agent, knownNames);
+    const nonCoordRecipients = primaryRecipients.filter((r) => r.toLowerCase() !== "coordinator");
+    let cleanedPrimaryReply =
+      primaryRecipients.length === 1
+        ? stripLeadingTargetMention(primaryReply.text, primaryRecipients[0]!)
+        : primaryReply.text;
+    if (isDoneStatusMessage(primaryReply)) {
+      cleanedPrimaryReply = stripLeadingDoneTag(cleanedPrimaryReply);
+    }
+    const primaryTag = classifyMessageTag(primaryReply);
+    const showSecondaryTag = primaryTag === "stall" || primaryTag === "blocked";
+    const shortReplyTime = formatBoardTime(primaryReply.time);
+    const timeMeta = [durationLabel, shortReplyTime].filter(Boolean).join(" · ");
+    const primaryByOther =
+      ticket.targetAgent !== null && primaryReply.agent.toLowerCase() !== ticket.targetAgent.toLowerCase();
+
+    return (
+      <article className={`min-w-0 overflow-x-hidden rounded-md border p-2.5 text-xs ${cardBorder}`}>
+        <CollapsibleMessageBody
+          content={cleanedPrimaryReply}
+          maxHeightPx={REPLY_COLLAPSED_MAX_PX}
+          expandAllSignal={expandAllSignal}
+          header={(toggle) => (
+            <>
+              {/* Single de-duplicated ticket header */}
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {statusBadge}
+                  {ticket.targetAgent && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSelectAgent(selectedAgent === ticket.targetAgent ? null : ticket.targetAgent)
+                      }
+                      className="truncate font-semibold text-foreground hover:underline"
+                    >
+                      @{ticket.targetAgent}
+                    </button>
+                  )}
+                  {isPeerTask && (
+                    <span className="text-[10.5px] text-muted-foreground">
+                      from @{task.agent}
+                    </span>
+                  )}
+                  {primaryByOther && (
+                    <span className="text-[10.5px] text-muted-foreground">
+                      reply by @{primaryReply.agent}
+                    </span>
+                  )}
+                  {nonCoordRecipients.length > 0 && (
+                    <span className="inline-flex flex-wrap items-center gap-1 text-[10.5px] text-muted-foreground">
+                      <span aria-hidden="true">→</span>
+                      {nonCoordRecipients.map((recipient, idx) => (
+                        <span key={`${recipient}-${idx}`} className="inline-flex items-center">
+                          {recipient === "all" ? (
+                            <span>@all</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onSelectAgent(selectedAgent === recipient ? null : recipient)}
+                              className="font-medium text-foreground/85 hover:underline"
+                            >
+                              @{recipient}
+                            </button>
+                          )}
+                          {idx < nonCoordRecipients.length - 1 ? <span className="mr-0.5">,</span> : null}
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                  {showSecondaryTag && (
+                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${messageTagTone(primaryTag)}`}>
+                      {primaryTag}
+                    </span>
+                  )}
+                  {extraReplies.length > 0 && (
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      +{extraReplies.length} {extraReplies.length === 1 ? "follow-up" : "follow-ups"}
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground">
+                  {timeMeta && <span className="font-mono">{timeMeta}</span>}
+                  <button
+                    type="button"
+                    aria-expanded={briefShown}
+                    onClick={() => setBriefShown((value) => !value)}
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    title={briefSummary ? `Brief #${task.seq}: ${briefSummary}` : `Toggle brief #${task.seq}`}
+                  >
+                    {briefShown ? "Hide brief ▴" : "Brief ▾"}
+                  </button>
+                  {toggle}
+                </div>
+              </div>
+
+              {briefShown && (
+                <div className="mb-2 rounded border border-border/65 bg-muted/25 px-2.5 py-1.5">
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-muted-foreground">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono">#{task.seq}</span>
+                      <span className="font-medium text-foreground/85">@{task.agent}</span>
+                      {ticket.targetAgent && (
+                        <>
+                          <span aria-hidden="true">→</span>
+                          <span className="font-medium text-foreground/85">@{ticket.targetAgent}</span>
+                        </>
+                      )}
+                      <span className="rounded border border-border bg-background/70 px-1 py-0.2 text-[9.5px]">
+                        brief
+                      </span>
+                    </div>
+                    {shortBriefTime && <span className="font-mono">{shortBriefTime}</span>}
+                  </div>
+                  <div className={`${SWARM_MD_WRAPPER_CLASS} text-foreground/85`}>
+                    <Markdown content={briefContent} className="text-[12px]! leading-[1.45]!" />
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        />
+
+        {extraReplies.length > 0 && (
+          <div className="mt-2 space-y-2 border-t border-border/50 pt-2">
+            {extraReplies.map((reply, idx) => {
+              const recipients = extractMessageRecipients(reply.text, reply.agent, knownNames);
+              let cleanedReply =
+                recipients.length === 1
+                  ? stripLeadingTargetMention(reply.text, recipients[0]!)
+                  : reply.text;
+              if (isDoneStatusMessage(reply)) {
+                cleanedReply = stripLeadingDoneTag(cleanedReply);
+              }
+              return (
+                <div
+                  key={`${reply.seq}-${reply.agent}-${idx}`}
+                  className={idx > 0 ? "border-t border-border/40 pt-2" : undefined}
+                >
+                  <CollapsibleMessageBody
+                    content={cleanedReply}
+                    maxHeightPx={REPLY_COLLAPSED_MAX_PX}
+                    expandAllSignal={expandAllSignal}
+                    header={(toggle) => (
+                      <BoardMessageMeta
+                        msg={reply}
+                        selectedAgent={selectedAgent}
+                        onSelectAgent={onSelectAgent}
+                        recipients={recipients}
+                        rightExtra={toggle}
+                      />
+                    )}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {status === "active" && ticket.targetAgent && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/40 pt-1.5 text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-1.5">
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  targetState ? memberStateDotClass(targetState) : "bg-amber-500/85"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  targetState ? memberStateDotClass(targetState) : "bg-amber-500/80"
                 }`}
               />
-              <span>{targetState === "working" || targetState === "thinking" ? "Working" : "Active"}</span>
-            </span>
-          )}
-          {ticket.targetAgent && (
-            <button
-              type="button"
-              onClick={() =>
-                onSelectAgent(selectedAgent === ticket.targetAgent ? null : ticket.targetAgent)
-              }
-              className="truncate font-semibold text-foreground hover:underline"
-            >
-              @{ticket.targetAgent}
-            </button>
-          )}
-          <span className="text-[10.5px] text-muted-foreground">
-            from @{ticket.task.agent}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-2 text-[10px] text-muted-foreground">
-          {durationLabel && <span className="font-mono">{durationLabel}</span>}
-          {ticket.replies.length > 1 && (
-            <span className="rounded bg-muted px-1.5 py-0.5 font-normal">
-              {ticket.replies.length} replies
-            </span>
-          )}
-        </div>
-      </div>
+              <span className="truncate">
+                {targetMember?.lastError && !targetMember.killed
+                  ? `@${ticket.targetAgent} error (${targetMember.lastError})`
+                  : targetMember?.activity
+                    ? `@${ticket.targetAgent} · ${targetMember.activity}`
+                    : targetState === "working" || targetState === "thinking"
+                      ? `@${ticket.targetAgent} is working...`
+                      : `Waiting for @${ticket.targetAgent}...`}
+              </span>
+            </div>
+            {formattedTargetSteps && (
+              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                {formattedTargetSteps} {targetMember?.steps === 1 ? "step" : "steps"}
+              </span>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  }
 
-      {/* Brief section: 1-line compact strip once worker has replied; 3-line collapsible preview while active */}
-      {hasReplies ? (
-        <div className="rounded border border-border/65 bg-muted/25 px-2 py-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              aria-expanded={briefShown}
-              onClick={() => setBriefShown((value) => !value)}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <span className="shrink-0 font-mono text-[10px]">#{ticket.task.seq}</span>
-              <span className="shrink-0 rounded border border-border bg-background/70 px-1 py-0.2 text-[9.5px] font-medium">
+  // Active (unanswered) ticket: single header + collapsible brief + live activity footer
+  return (
+    <article className={`min-w-0 overflow-x-hidden rounded-md border p-2.5 text-xs ${cardBorder}`}>
+      <CollapsibleMessageBody
+        content={briefContent}
+        maxHeightPx={BRIEF_COLLAPSED_MAX_PX}
+        toneClass="text-foreground/85"
+        expandLabel="Expand brief ▾"
+        collapseLabel="Collapse ▴"
+        expandAllSignal={expandAllSignal}
+        header={(toggle) => (
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {statusBadge}
+              {ticket.targetAgent && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSelectAgent(selectedAgent === ticket.targetAgent ? null : ticket.targetAgent)
+                  }
+                  className="truncate font-semibold text-foreground hover:underline"
+                >
+                  @{ticket.targetAgent}
+                </button>
+              )}
+              <span className="text-[10.5px] text-muted-foreground">from @{task.agent}</span>
+              <span className="font-mono text-[10px] text-muted-foreground">#{task.seq}</span>
+              <span className="rounded border border-border bg-muted/60 px-1 py-0.2 text-[9.5px] text-muted-foreground">
                 brief
               </span>
-              <span className="truncate">{briefSummary || "Assigned task"}</span>
-            </button>
-            <button
-              type="button"
-              aria-expanded={briefShown}
-              onClick={() => setBriefShown((value) => !value)}
-              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              {briefShown ? "Hide brief ▴" : "Brief ▾"}
-            </button>
-          </div>
-          {briefShown && (
-            <div className={`mt-1.5 border-t border-border/50 pt-1.5 ${SWARM_MD_WRAPPER_CLASS} text-foreground/85`}>
-              <Markdown content={briefContent} className="text-[12px]! leading-[1.45]!" />
             </div>
-          )}
-        </div>
-      ) : (
-        <div className="rounded border border-border/70 bg-muted/25 px-2.5 py-2">
-          <CollapsibleMessageBody
-            content={briefContent}
-            maxHeightPx={BRIEF_COLLAPSED_MAX_PX}
-            toneClass="text-foreground/85"
-            fadeFromClass="from-muted/95 via-muted/70"
-            expandLabel="Expand brief ▾"
-            collapseLabel="Collapse ▴"
-            expandAllSignal={expandAllSignal}
-            header={(toggle) => (
-              <BoardMessageMeta
-                msg={ticket.task!}
-                selectedAgent={selectedAgent}
-                onSelectAgent={onSelectAgent}
-                recipients={ticket.targetAgent ? [ticket.targetAgent] : []}
-                rightExtra={toggle}
-              />
-            )}
-          />
-        </div>
-      )}
-
-      {/* Replies: collapsed by default (~3 lines) with explicit routing arrows and Read full toggle */}
-      {hasReplies && (
-        <div className="mt-2 space-y-2">
-          {ticket.replies.map((reply, idx) => {
-            const recipients = extractMessageRecipients(reply.text, reply.agent, knownNames);
-            let cleanedReply =
-              recipients.length === 1
-                ? stripLeadingTargetMention(reply.text, recipients[0]!)
-                : reply.text;
-            if (isDoneStatusMessage(reply)) {
-              cleanedReply = stripLeadingDoneTag(cleanedReply);
-            }
-            return (
-              <div
-                key={`${reply.seq}-${reply.agent}-${idx}`}
-                className={idx > 0 ? "border-t border-border/50 pt-2" : undefined}
-              >
-                <CollapsibleMessageBody
-                  content={cleanedReply}
-                  maxHeightPx={REPLY_COLLAPSED_MAX_PX}
-                  expandAllSignal={expandAllSignal}
-                  header={(toggle) => (
-                    <BoardMessageMeta
-                      msg={reply}
-                      selectedAgent={selectedAgent}
-                      onSelectAgent={onSelectAgent}
-                      recipients={recipients}
-                      rightExtra={toggle}
-                    />
-                  )}
-                />
-              </div>
-            );
-          })}
-        </div>
-      )}
+            <div className="flex shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground">
+              {shortBriefTime && <span className="font-mono">{shortBriefTime}</span>}
+              {toggle}
+            </div>
+          </div>
+        )}
+      />
 
       {status === "active" && ticket.targetAgent && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/40 pt-1.5 text-[11px] text-muted-foreground">
@@ -842,16 +971,217 @@ function SwarmScreenshotCard({
   );
 }
 
+function waterfallBarTone(state: SwarmWaterfallBar["state"]): string {
+  switch (state) {
+    case "done":
+      return "bg-emerald-500/80 dark:bg-emerald-500/75";
+    case "working":
+      return "bg-emerald-500 animate-pulse";
+    case "thinking":
+      return "bg-amber-400 animate-pulse";
+    case "waiting":
+      return "bg-amber-500/70";
+    case "error":
+      return "bg-destructive";
+  }
+}
+
+function SwarmWaterfallStrip({
+  waterfall,
+  selectedAgent,
+  onSelectAgent,
+}: {
+  waterfall: SwarmWaterfallModel;
+  selectedAgent: string | null;
+  onSelectAgent: (agent: string | null) => void;
+}) {
+  return (
+    <div className="mt-2 rounded border border-border/70 bg-background/60 px-2.5 py-2">
+      <div className="mb-1.5 flex items-center justify-between gap-2 font-mono text-[9.5px] text-muted-foreground">
+        <span>{waterfall.startLabel ?? ""}</span>
+        <span>{waterfall.totalDurationLabel ? `${waterfall.totalDurationLabel} span` : "Waves"}</span>
+        <span className={waterfall.hasLiveBar ? "font-medium text-emerald-600 dark:text-emerald-400" : undefined}>
+          {waterfall.endLabel ?? ""}
+        </span>
+      </div>
+      <div className="space-y-1">
+        {waterfall.bars.map((bar) => {
+          const isSelected = selectedAgent === bar.agent;
+          return (
+            <button
+              key={bar.ticketId}
+              type="button"
+              aria-pressed={isSelected}
+              onClick={() => onSelectAgent(isSelected ? null : bar.agent)}
+              className={`flex w-full items-center gap-2 rounded px-1 py-0.5 text-left transition-colors ${
+                isSelected ? "bg-accent text-foreground" : "hover:bg-accent/50"
+              }`}
+              title={[
+                `@${bar.agent}`,
+                bar.state,
+                bar.durationLabel ? `duration ${bar.durationLabel}` : null,
+                bar.ticks.length > 0
+                  ? `${bar.ticks.length} follow-up ${bar.ticks.length === 1 ? "post" : "posts"}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              <span
+                className={`w-[126px] shrink-0 truncate font-mono text-[10px] ${
+                  isSelected ? "font-semibold text-foreground" : "text-foreground/85"
+                }`}
+              >
+                @{bar.agent}
+              </span>
+              <span className="relative h-2.5 flex-1 overflow-visible rounded-sm bg-muted/70">
+                <span
+                  className={`absolute inset-y-0 rounded-sm ${waterfallBarTone(bar.state)}`}
+                  style={{ left: `${bar.startPct}%`, width: `${bar.widthPct}%` }}
+                />
+                {bar.ticks.map((tick) => (
+                  <span
+                    key={`${bar.ticketId}-t-${tick.seq}`}
+                    className="absolute inset-y-[-1px] w-1 -translate-x-1/2 rounded-full bg-foreground/80 ring-1 ring-card"
+                    style={{ left: `${tick.pct}%` }}
+                    title={`#${tick.seq}${tick.timeLabel ? ` (${tick.timeLabel})` : ""}: ${tick.label}`}
+                  />
+                ))}
+              </span>
+              <span className="w-[44px] shrink-0 text-right font-mono text-[9.5px] text-muted-foreground">
+                {bar.durationLabel ?? ""}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SwarmWorkerCard({
+  member,
+  allTickets,
+  postCount,
+  isSelected,
+  onSelect,
+}: {
+  member: SwarmMember;
+  allTickets: readonly SwarmBoardTicket[];
+  postCount: number;
+  isSelected: boolean;
+  onSelect: () => void;
+}) {
+  const displayState = resolveSwarmMemberDisplayState(member, allTickets);
+  const statusLabel = displayState === "done" ? "done" : formatMemberStatusLabel(member);
+  const doneSummary =
+    displayState === "done" || displayState === "stopped"
+      ? getLatestDoneSummaryForAgent(member.name, allTickets, 110)
+      : null;
+  const shortModel = shortModelName(member.model);
+  const stepsText = formatStepCount(member.steps);
+  const hasFooterMeta =
+    Boolean(shortModel) ||
+    postCount > 1 ||
+    (Boolean(stepsText) && !member.killed) ||
+    Boolean(member.workspaceMode && member.workspaceMode !== "inherit");
+
+  return (
+    <button
+      type="button"
+      aria-pressed={isSelected}
+      onClick={onSelect}
+      className={`flex min-w-0 flex-col justify-between gap-0.5 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+        isSelected
+          ? "border-foreground/45 bg-accent text-foreground"
+          : displayState === "error"
+            ? "border-destructive/45 bg-destructive/10 text-foreground hover:bg-destructive/15"
+            : displayState === "done"
+              ? "border-emerald-500/25 bg-card text-foreground hover:bg-accent/60"
+              : "border-border bg-card text-foreground hover:bg-accent/60"
+      } ${member.killed ? "opacity-80" : ""}`}
+      title={[
+        `${member.name} (${member.role})`,
+        `status: ${statusLabel}`,
+        postCount > 1 ? `posts: ${postCount}` : null,
+        doneSummary ? `result: ${doneSummary}` : null,
+        member.activity ? `activity: ${member.activity}` : null,
+        member.steps !== null ? `steps: ${member.steps}` : null,
+        member.lastError ? `error: ${member.lastError}` : null,
+        member.model ? `model: ${member.model}` : null,
+        member.workspaceMode && member.workspaceMode !== "inherit" ? `workspace: ${member.workspaceMode}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    >
+      {/* Top row: full identity + status badge */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(displayState)}`} />
+          <span className="truncate font-medium">@{member.name}</span>
+        </div>
+        {(displayState === "done" || (displayState === "stopped" && doneSummary)) && (
+          <span
+            className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${
+              displayState === "done"
+                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                : "bg-muted text-muted-foreground"
+            }`}
+          >
+            done
+          </span>
+        )}
+      </div>
+
+      {/* Middle row: 100% full-width activity or done summary */}
+      <div
+        className={`truncate text-[10.5px] leading-snug ${
+          member.lastError && !member.killed ? "text-destructive" : "text-muted-foreground"
+        }`}
+      >
+        {!member.killed && (member.lastError ?? member.activity)
+          ? (member.lastError ?? member.activity)
+          : doneSummary ?? statusLabel}
+      </div>
+
+      {/* Optional compact footer metadata (model, workspace, multi-post badge, steps) */}
+      {hasFooterMeta && (
+        <div className="flex items-center justify-between gap-2 text-[9.5px] text-muted-foreground/80">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {shortModel && <span className="truncate">{shortModel}</span>}
+            {member.workspaceMode && member.workspaceMode !== "inherit" && (
+              <span className="shrink-0 rounded bg-muted/70 px-1 py-0.2 text-[9px]">
+                {member.workspaceMode}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {postCount > 1 && (
+              <span className="rounded bg-muted px-1 py-0.2 font-medium text-muted-foreground">
+                {postCount} posts
+              </span>
+            )}
+            {stepsText && !member.killed && <span className="font-mono">{stepsText} st</span>}
+          </div>
+        </div>
+      )}
+    </button>
+  );
+}
+
 function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   const isVisible = experimental_useTabVisible();
   const rpc = useRpc<typeof swarmRpcContract>();
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const [selectedWorkstreamId, setSelectedWorkstreamId] = useState<string | null>(null);
   const [boardMode, setBoardMode] = useState<"tasks" | "feed">("tasks");
   const [ticketFilter, setTicketFilter] = useState<"all" | "active" | "done">("all");
   const [activeView, setActiveView] = useState<"board" | "timeline">("board");
   const [newestFirst, setNewestFirst] = useState(false);
   const [planExpanded, setPlanExpanded] = useState(false);
+  const [wavesExpanded, setWavesExpanded] = useState(false);
   const [workersExpanded, setWorkersExpanded] = useState(true);
+  const [archiveExpanded, setArchiveExpanded] = useState(false);
   const [expandAllSignal, setExpandAllSignal] = useState<ExpandAllSignal>({ epoch: 0, expanded: false });
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
@@ -1004,11 +1334,14 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     screenshotQueueRef.current = [];
     screenshotQueuedKeysRef.current.clear();
     setSelectedAgent(null);
+    setSelectedWorkstreamId(null);
     setBoardMode("tasks");
     setTicketFilter("all");
     setActiveView("board");
     setPlanExpanded(false);
+    setWavesExpanded(false);
     setWorkersExpanded(true);
+    setArchiveExpanded(false);
     setExpandAllSignal({ epoch: 0, expanded: false });
     setLightboxIndex(null);
     setData(null);
@@ -1099,43 +1432,132 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     return [...names];
   }, [data?.members, data?.messages]);
 
-  const memberCounts = useMemo(() => {
-    let working = 0;
-    let done = 0;
-    let active = 0;
-    for (const member of data?.members ?? []) {
-      const displayState = resolveSwarmMemberDisplayState(member, allTickets);
-      if (displayState !== "stopped") active += 1;
-      if (displayState === "working" || displayState === "thinking") working += 1;
-      else if (displayState === "done") done += 1;
-    }
-    return { working, done, active, total: data?.members.length ?? 0 };
-  }, [allTickets, data?.members]);
+  const filterGroups = useMemo(
+    () => buildSwarmFilterGroups(data?.plan ?? null, data?.workstreams ?? []),
+    [data?.plan, data?.workstreams],
+  );
+
+  const activeFilterGroup = useMemo(
+    () => (selectedWorkstreamId ? filterGroups.find((g) => g.id === selectedWorkstreamId) ?? null : null),
+    [filterGroups, selectedWorkstreamId],
+  );
+
+  const activeGroupMentionPatterns = useMemo(
+    () => (activeFilterGroup ? activeFilterGroup.agents.map((name) => swarmMentionPattern(name)) : []),
+    [activeFilterGroup],
+  );
+
+  const handleToggleWorkstream = useCallback(
+    (group: SwarmFilterGroup) => {
+      setSelectedWorkstreamId((prev) => {
+        if (prev === group.id) return null;
+        if (selectedAgent && !group.agentSetLower.has(selectedAgent.toLowerCase())) {
+          setSelectedAgent(null);
+        }
+        return group.id;
+      });
+    },
+    [selectedAgent],
+  );
+
+  const handleSelectAgent = useCallback(
+    (agent: string | null) => {
+      setSelectedAgent(agent);
+      if (agent && activeFilterGroup && !activeFilterGroup.agentSetLower.has(agent.toLowerCase())) {
+        setSelectedWorkstreamId(null);
+      }
+    },
+    [activeFilterGroup],
+  );
+
+  const postCounts = useMemo(
+    () => countPostsByAgent(data?.messages ?? []),
+    [data?.messages],
+  );
+
+  const headerSummary = useMemo(
+    () =>
+      formatSwarmHeaderSummary({
+        members: data?.members ?? [],
+        tickets: allTickets,
+        totalMessages: data?.totalMessages ?? 0,
+        screenshotCount: screenshots.length,
+      }),
+    [allTickets, data?.members, data?.totalMessages, screenshots.length],
+  );
 
   const erroredMembers = useMemo(
     () => (data?.members ?? []).filter((member) => !member.killed && Boolean(member.lastError)),
     [data?.members],
   );
 
+  const coordinatorMember = useMemo(
+    () => (data?.members ?? []).find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null,
+    [data?.members],
+  );
+
+  const allWorkerMembers = useMemo(() => {
+    const raw = (data?.members ?? []).filter((m) => m !== coordinatorMember);
+    return sortSwarmWorkersByPriority(raw, allTickets);
+  }, [allTickets, coordinatorMember, data?.members]);
+
+  const filteredWorkerMembers = useMemo(() => {
+    if (!activeFilterGroup) return allWorkerMembers;
+    return allWorkerMembers.filter((m) => activeFilterGroup.agentSetLower.has(m.name.toLowerCase()));
+  }, [activeFilterGroup, allWorkerMembers]);
+
+  const workerPartition = useMemo(
+    () => partitionSwarmWorkers(filteredWorkerMembers, allTickets),
+    [allTickets, filteredWorkerMembers],
+  );
+
   const visibleFeedMessages = useMemo(() => {
     const base = data?.messages ?? [];
+    const byGroup = activeFilterGroup
+      ? base.filter(
+          (msg) =>
+            activeFilterGroup.agentSetLower.has(msg.agent.toLowerCase()) ||
+            activeGroupMentionPatterns.some((re) => re.test(msg.text)),
+        )
+      : base;
     const mention = selectedAgent ? swarmMentionPattern(selectedAgent) : null;
     const filtered = selectedAgent
-      ? base.filter((msg) => msg.agent === selectedAgent || (mention !== null && mention.test(msg.text)))
-      : base;
-    const sorted = [...filtered].sort((a, b) => (newestFirst ? b.seq - a.seq : a.seq - b.seq));
-    return sorted;
-  }, [data?.messages, newestFirst, selectedAgent]);
+      ? byGroup.filter((msg) => msg.agent === selectedAgent || (mention !== null && mention.test(msg.text)))
+      : byGroup;
+    return [...filtered].sort((a, b) => (newestFirst ? b.seq - a.seq : a.seq - b.seq));
+  }, [activeFilterGroup, activeGroupMentionPatterns, data?.messages, newestFirst, selectedAgent]);
 
   const progress = useMemo(
     () => computeSwarmProgress(allTickets, membersByName),
     [allTickets, membersByName],
   );
 
+  const workstreamFilteredTickets = useMemo(() => {
+    if (!activeFilterGroup) return allTickets;
+    return allTickets.filter((ticket) => {
+      if (ticket.targetAgent && activeFilterGroup.agentSetLower.has(ticket.targetAgent.toLowerCase())) {
+        return true;
+      }
+      if (!ticket.task) {
+        return ticket.replies.some(
+          (reply) =>
+            activeFilterGroup.agentSetLower.has(reply.agent.toLowerCase()) ||
+            activeGroupMentionPatterns.some((re) => re.test(reply.text)),
+        );
+      }
+      return ticket.replies.some((reply) => activeFilterGroup.agentSetLower.has(reply.agent.toLowerCase()));
+    });
+  }, [activeFilterGroup, activeGroupMentionPatterns, allTickets]);
+
+  const waterfall = useMemo(
+    () => computeSwarmWaterfall(workstreamFilteredTickets, membersByName),
+    [membersByName, workstreamFilteredTickets],
+  );
+
   const agentFilteredTickets = useMemo(() => {
     const mention = selectedAgent ? swarmMentionPattern(selectedAgent) : null;
     const filtered = selectedAgent
-      ? allTickets.filter((ticket) => {
+      ? workstreamFilteredTickets.filter((ticket) => {
           if (ticket.targetAgent === selectedAgent) return true;
           if (
             ticket.task &&
@@ -1147,12 +1569,12 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
             (reply) => reply.agent === selectedAgent || (mention !== null && mention.test(reply.text)),
           );
         })
-      : allTickets;
+      : workstreamFilteredTickets;
     return filtered.map((ticket) => ({
       ticket,
       status: classifyBoardTicketStatus(ticket, membersByName),
     }));
-  }, [allTickets, membersByName, selectedAgent]);
+  }, [membersByName, selectedAgent, workstreamFilteredTickets]);
 
   const ticketCounts = useMemo(() => {
     let active = 0;
@@ -1171,6 +1593,16 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
         : agentFilteredTickets.filter((item) => item.status === ticketFilter);
     return newestFirst ? [...byStatus].reverse() : byStatus;
   }, [agentFilteredTickets, ticketFilter, newestFirst]);
+
+  const showFeedDateDividers = useMemo(
+    () => hasMultipleDates(visibleFeedMessages.map((m) => m.time)),
+    [visibleFeedMessages],
+  );
+
+  const showTicketDateDividers = useMemo(
+    () => hasMultipleDates(visibleTickets.map(({ ticket }) => (ticket.task ?? ticket.replies[0])?.time ?? null)),
+    [visibleTickets],
+  );
 
   if (isLoading && !data) {
     return (
@@ -1210,9 +1642,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   }
 
   const live = isSwarmLive(data);
-  const coordinatorMember = data.members.find((m) => m.role === "coordinator" || m.name === "coordinator") ?? null;
-  const workerMembers = data.members.filter((m) => m !== coordinatorMember);
-  const planGroupsCount = (data.plan?.threads.length ?? 0) + data.workstreams.length;
+  const planGroupsCount = filterGroups.length;
   const lightboxShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
   const lightboxLoaded =
     lightboxShot !== null ? screenshotCacheRef.current.get(`${threadId}:${lightboxShot.id}`) : undefined;
@@ -1231,29 +1661,8 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               {data.title ?? "Swarm Board"}
             </h2>
           </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
-            <span>
-              {[
-                memberCounts.working > 0 ? `${memberCounts.working} working` : null,
-                memberCounts.done > 0 ? `${memberCounts.done} done` : null,
-                memberCounts.working === 0 && memberCounts.done === 0 ? `${memberCounts.active} active` : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-              {memberCounts.total > memberCounts.active ? ` (${memberCounts.active}/${memberCounts.total})` : ""}
-            </span>
-            <span>·</span>
-            <span>
-              {data.totalMessages} {data.totalMessages === 1 ? "post" : "posts"}
-            </span>
-            {screenshots.length > 0 && (
-              <>
-                <span>·</span>
-                <span>
-                  {screenshots.length} {screenshots.length === 1 ? "shot" : "shots"}
-                </span>
-              </>
-            )}
+          <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+            {headerSummary}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -1301,29 +1710,31 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
 
       {/* Scrollable body */}
       <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
-        {/* Compact Goal, Progress, and Collapsible Plan */}
-        {(data.plan || data.headline || data.workstreams.length > 0) && (
+        {/* Compact Goal, Progress, Interactive Plan Chips, and Collapsible Waves Waterfall */}
+        {(data.plan || data.headline || data.workstreams.length > 0 || progress.total > 0 || waterfall !== null) && (
           <section className="rounded-md border border-border bg-card px-2.5 py-2">
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                {(data.plan?.goalTitle ?? data.headline) && (
-                  <div className="truncate text-xs font-semibold text-foreground">
-                    {data.plan?.goalTitle ?? data.headline}
-                  </div>
-                )}
-                {data.plan?.goalLine && (
-                  <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{data.plan.goalLine}</p>
-                )}
-                {data.plan?.goalTitle && data.headline && data.headline !== data.plan.goalTitle && (
-                  <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{data.headline}</p>
+            {(data.plan?.goalTitle ?? data.headline ?? (progress.total > 0 ? "Swarm progress" : null)) && (
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  {(data.plan?.goalTitle ?? data.headline) && (
+                    <div className="truncate text-xs font-semibold text-foreground">
+                      {data.plan?.goalTitle ?? data.headline}
+                    </div>
+                  )}
+                  {data.plan?.goalLine && (
+                    <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{data.plan.goalLine}</p>
+                  )}
+                  {data.plan?.goalTitle && data.headline && data.headline !== data.plan.goalTitle && (
+                    <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">{data.headline}</p>
+                  )}
+                </div>
+                {progress.total > 0 && (
+                  <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-foreground">
+                    {progress.done}/{progress.total} done ({progress.percent}%)
+                  </span>
                 )}
               </div>
-              {progress.total > 0 && (
-                <span className="shrink-0 rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-foreground">
-                  {progress.done}/{progress.total} done ({progress.percent}%)
-                </span>
-              )}
-            </div>
+            )}
             {progress.total > 0 && (
               <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted">
                 <div
@@ -1334,33 +1745,61 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                 />
               </div>
             )}
-            {planGroupsCount > 0 && (
+            {(planGroupsCount > 0 || waterfall !== null) && (
               <div className="mt-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-expanded={planExpanded}
-                    onClick={() => setPlanExpanded((prev) => !prev)}
-                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <span>{planExpanded ? "▾" : "▸"}</span>
-                    <span>Plan ({planGroupsCount})</span>
-                  </button>
+                  {planGroupsCount > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={planExpanded}
+                      onClick={() => setPlanExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      <span>{planExpanded ? "▾" : "▸"}</span>
+                      <span>Plan ({planGroupsCount})</span>
+                    </button>
+                  )}
+                  {waterfall !== null && (
+                    <button
+                      type="button"
+                      aria-expanded={wavesExpanded}
+                      onClick={() => setWavesExpanded((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium transition-colors ${
+                        wavesExpanded
+                          ? "bg-accent text-foreground"
+                          : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                      }`}
+                    >
+                      <span>{wavesExpanded ? "▾" : "▸"}</span>
+                      <span>Waves</span>
+                    </button>
+                  )}
                   {!planExpanded &&
                     data.plan?.threads.map((group) => {
+                      const filterGroup = filterGroups.find((fg) => fg.id === `plan:${group.id}`);
+                      const isSelectedGroup = selectedWorkstreamId === `plan:${group.id}`;
                       const gp = computePlanThreadProgress(group, allTickets, membersByName);
                       const isDone = gp.total > 0 && gp.done >= gp.total;
                       return (
                         <button
                           key={group.id}
                           type="button"
-                          onClick={() => setPlanExpanded(true)}
-                          className={`inline-flex max-w-[210px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
-                            isDone
-                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                              : "border-border/80 bg-background/70 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                          aria-pressed={isSelectedGroup}
+                          onClick={() => {
+                            if (filterGroup) handleToggleWorkstream(filterGroup);
+                          }}
+                          className={`inline-flex max-w-[220px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+                            isSelectedGroup
+                              ? "border-foreground/50 bg-accent font-medium text-foreground ring-1 ring-foreground/20"
+                              : isDone
+                                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
+                                : "border-border/80 bg-background/70 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                           }`}
-                          title={group.goal ? `${group.title} — ${group.goal}` : group.title}
+                          title={
+                            group.goal
+                              ? `Filter by ${group.title} · ${group.goal}`
+                              : `Filter by ${group.title}`
+                          }
                         >
                           <span className="truncate">{group.title}</span>
                           {gp.total > 0 && (
@@ -1372,26 +1811,63 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                       );
                     })}
                   {!planExpanded &&
-                    data.workstreams.map((ws) => (
-                      <button
-                        key={ws.id}
-                        type="button"
-                        onClick={() => setPlanExpanded(true)}
-                        className={`inline-flex max-w-[200px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${workstreamStateTone(ws.state)}`}
-                        title={ws.note ? `${ws.title} — ${ws.note}` : ws.title}
-                      >
-                        <span className="truncate">{ws.title}</span>
-                      </button>
-                    ))}
+                    data.workstreams.map((ws) => {
+                      const filterGroup = filterGroups.find((fg) => fg.id === `ws:${ws.id}`);
+                      const isSelectedGroup = selectedWorkstreamId === `ws:${ws.id}`;
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          aria-pressed={isSelectedGroup}
+                          onClick={() => {
+                            if (filterGroup) handleToggleWorkstream(filterGroup);
+                          }}
+                          className={`inline-flex max-w-[200px] items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+                            isSelectedGroup
+                              ? "border-foreground/50 bg-accent font-medium text-foreground ring-1 ring-foreground/20"
+                              : workstreamStateTone(ws.state)
+                          }`}
+                          title={ws.note ? `Filter by ${ws.title} · ${ws.note}` : `Filter by ${ws.title}`}
+                        >
+                          <span className="truncate">{ws.title}</span>
+                        </button>
+                      );
+                    })}
                 </div>
+                {wavesExpanded && waterfall !== null && (
+                  <SwarmWaterfallStrip
+                    waterfall={waterfall}
+                    selectedAgent={selectedAgent}
+                    onSelectAgent={handleSelectAgent}
+                  />
+                )}
                 {planExpanded && (
                   <div className="mt-1.5 space-y-1.5">
                     {data.plan?.threads.map((group) => {
+                      const filterGroup = filterGroups.find((fg) => fg.id === `plan:${group.id}`);
+                      const isSelectedGroup = selectedWorkstreamId === `plan:${group.id}`;
                       const gp = computePlanThreadProgress(group, allTickets, membersByName);
                       return (
-                        <div key={group.id} className="rounded border border-border/70 bg-background/60 px-2 py-1.5">
+                        <div
+                          key={group.id}
+                          className={`rounded border px-2 py-1.5 transition-colors ${
+                            isSelectedGroup
+                              ? "border-foreground/45 bg-accent/40"
+                              : "border-border/70 bg-background/60"
+                          }`}
+                        >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-medium text-foreground">{group.title}</span>
+                            <button
+                              type="button"
+                              aria-pressed={isSelectedGroup}
+                              onClick={() => {
+                                if (filterGroup) handleToggleWorkstream(filterGroup);
+                              }}
+                              className="truncate text-left text-[11px] font-medium text-foreground hover:underline"
+                              title="Filter workers and board to this workstream"
+                            >
+                              {group.title}
+                            </button>
                             {gp.total > 0 && (
                               <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                                 {gp.done}/{gp.total}
@@ -1414,7 +1890,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                                     key={taskAgent}
                                     type="button"
                                     aria-pressed={isSel}
-                                    onClick={() => setSelectedAgent(isSel ? null : taskAgent)}
+                                    onClick={() => handleSelectAgent(isSel ? null : taskAgent)}
                                     className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-left text-[10px] transition-colors ${
                                       isSel
                                         ? "border-foreground/40 bg-accent text-foreground"
@@ -1437,44 +1913,66 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                         </div>
                       );
                     })}
-                    {data.workstreams.map((ws) => (
-                      <div key={ws.id} className="rounded border border-border/70 bg-background/60 px-2 py-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <span className="text-[11px] font-medium text-foreground">{ws.title}</span>
-                          <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${workstreamStateTone(ws.state)}`}>
-                            {ws.state}
-                          </span>
-                        </div>
-                        {ws.note && <div className="mt-0.5 text-[11px] text-muted-foreground">{ws.note}</div>}
-                        {ws.owners.length > 0 && (
-                          <div className="mt-1 flex flex-wrap gap-1">
-                            {ws.owners.map((owner) => {
-                              const ownerMember = membersByName.get(owner);
-                              const ownerState = ownerMember ? resolveSwarmMemberState(ownerMember) : null;
-                              const isSel = selectedAgent === owner;
-                              return (
-                                <button
-                                  key={owner}
-                                  type="button"
-                                  aria-pressed={isSel}
-                                  onClick={() => setSelectedAgent(isSel ? null : owner)}
-                                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
-                                    isSel
-                                      ? "bg-accent font-medium text-foreground"
-                                      : "bg-muted text-muted-foreground hover:text-foreground"
-                                  }`}
-                                >
-                                  {ownerState && (
-                                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(ownerState)}`} />
-                                  )}
-                                  <span>@{owner}</span>
-                                </button>
-                              );
-                            })}
+                    {data.workstreams.map((ws) => {
+                      const filterGroup = filterGroups.find((fg) => fg.id === `ws:${ws.id}`);
+                      const isSelectedGroup = selectedWorkstreamId === `ws:${ws.id}`;
+                      return (
+                        <div
+                          key={ws.id}
+                          className={`rounded border px-2 py-1.5 transition-colors ${
+                            isSelectedGroup
+                              ? "border-foreground/45 bg-accent/40"
+                              : "border-border/70 bg-background/60"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <button
+                              type="button"
+                              aria-pressed={isSelectedGroup}
+                              onClick={() => {
+                                if (filterGroup) handleToggleWorkstream(filterGroup);
+                              }}
+                              className="truncate text-left text-[11px] font-medium text-foreground hover:underline"
+                            >
+                              {ws.title}
+                            </button>
+                            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${workstreamStateTone(ws.state)}`}>
+                              {ws.state}
+                            </span>
                           </div>
-                        )}
-                      </div>
-                    ))}
+                          {ws.note && <div className="mt-0.5 text-[11px] text-muted-foreground">{ws.note}</div>}
+                          {ws.owners.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {ws.owners.map((owner) => {
+                                const ownerMember = membersByName.get(owner);
+                                const ownerState = ownerMember
+                                  ? resolveSwarmMemberDisplayState(ownerMember, allTickets)
+                                  : null;
+                                const isSel = selectedAgent === owner;
+                                return (
+                                  <button
+                                    key={owner}
+                                    type="button"
+                                    aria-pressed={isSel}
+                                    onClick={() => handleSelectAgent(isSel ? null : owner)}
+                                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                                      isSel
+                                        ? "bg-accent font-medium text-foreground"
+                                        : "bg-muted text-muted-foreground hover:text-foreground"
+                                    }`}
+                                  >
+                                    {ownerState && (
+                                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(ownerState)}`} />
+                                    )}
+                                    <span>@{owner}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1485,7 +1983,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
         {/* Collapsible Workers Grid + Compact Coordinator Bar */}
         {data.members.length > 0 && (
           <section className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
               <button
                 type="button"
                 aria-expanded={workersExpanded}
@@ -1494,25 +1992,35 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               >
                 <span>{workersExpanded ? "▾" : "▸"}</span>
                 <span>
-                  {workerMembers.length > 0
-                    ? `Workers (${workerMembers.length})`
+                  {allWorkerMembers.length > 0
+                    ? activeFilterGroup
+                      ? `Workers (${filteredWorkerMembers.length}/${allWorkerMembers.length})`
+                      : `Workers (${allWorkerMembers.length})`
                     : `Roster (${data.members.length})`}
                 </span>
               </button>
-              {selectedAgent && (
+              {(selectedAgent || activeFilterGroup) && (
                 <button
                   type="button"
-                  onClick={() => setSelectedAgent(null)}
+                  onClick={() => {
+                    setSelectedAgent(null);
+                    setSelectedWorkstreamId(null);
+                  }}
                   className="text-[11px] text-foreground underline underline-offset-2"
                 >
-                  Clear filter (@{selectedAgent})
+                  Clear filter
+                  {selectedAgent
+                    ? ` (@${selectedAgent})`
+                    : activeFilterGroup
+                      ? ` (${activeFilterGroup.title})`
+                      : ""}
                 </button>
               )}
             </div>
 
             {workersExpanded && (
               <div className="space-y-1.5">
-                {coordinatorMember && (() => {
+                {coordinatorMember && !activeFilterGroup && (() => {
                   const isSelected = selectedAgent === coordinatorMember.name;
                   const state = resolveSwarmMemberState(coordinatorMember);
                   const statusLabel = formatMemberStatusLabel(coordinatorMember);
@@ -1522,7 +2030,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                     <button
                       type="button"
                       aria-pressed={isSelected}
-                      onClick={() => setSelectedAgent(isSelected ? null : coordinatorMember.name)}
+                      onClick={() => handleSelectAgent(isSelected ? null : coordinatorMember.name)}
                       className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
                         isSelected
                           ? "border-foreground/45 bg-accent text-foreground"
@@ -1565,98 +2073,52 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   );
                 })()}
 
-                {workerMembers.length > 0 && (
+                {workerPartition.primary.length > 0 && (
                   <div
                     className="grid gap-1.5"
-                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(205px, 1fr))" }}
+                    style={{ gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))" }}
                   >
-                    {workerMembers.map((member) => {
-                      const isSelected = selectedAgent === member.name;
-                      const displayState = resolveSwarmMemberDisplayState(member, allTickets);
-                      const statusLabel =
-                        displayState === "done" ? "done" : formatMemberStatusLabel(member);
-                      const doneSummary =
-                        displayState === "done" || displayState === "stopped"
-                          ? getLatestDoneSummaryForAgent(member.name, allTickets, 84)
-                          : null;
-                      const shortModel = shortModelName(member.model);
-                      const stepsText = formatStepCount(member.steps);
-                      return (
-                        <button
-                          key={member.name}
-                          type="button"
-                          aria-pressed={isSelected}
-                          onClick={() => setSelectedAgent(isSelected ? null : member.name)}
-                          className={`flex min-w-0 flex-col justify-between gap-1 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-                            isSelected
-                              ? "border-foreground/45 bg-accent text-foreground"
-                              : displayState === "error"
-                                ? "border-destructive/45 bg-destructive/10 text-foreground hover:bg-destructive/15"
-                                : displayState === "done"
-                                  ? "border-emerald-500/25 bg-card text-foreground hover:bg-accent/60"
-                                  : "border-border bg-card text-foreground hover:bg-accent/60"
-                          } ${member.killed ? "opacity-75" : ""}`}
-                          title={[
-                            `${member.name} (${member.role})`,
-                            `status: ${statusLabel}`,
-                            doneSummary ? `result: ${doneSummary}` : null,
-                            member.activity ? `activity: ${member.activity}` : null,
-                            member.steps !== null ? `steps: ${member.steps}` : null,
-                            member.lastError ? `error: ${member.lastError}` : null,
-                            member.model ? `model: ${member.model}` : null,
-                            member.workspaceMode && member.workspaceMode !== "inherit"
-                              ? `workspace: ${member.workspaceMode}`
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(displayState)}`} />
-                              <span className="truncate font-medium">@{member.name}</span>
-                              {(displayState === "done" || (displayState === "stopped" && doneSummary)) && (
-                                <span
-                                  className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${
-                                    displayState === "done"
-                                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                      : "bg-muted text-muted-foreground"
-                                  }`}
-                                >
-                                  done
-                                </span>
-                              )}
-                              {member.workspaceMode && member.workspaceMode !== "inherit" && (
-                                <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[9.5px] text-muted-foreground">
-                                  {member.workspaceMode}
-                                </span>
-                              )}
-                            </div>
-                            {stepsText && !member.killed && (
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                {stepsText} st
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-[10px]">
-                            <span
-                              className={`min-w-0 flex-1 truncate ${
-                                member.lastError && !member.killed ? "text-destructive" : "text-muted-foreground"
-                              }`}
-                            >
-                              {!member.killed && (member.lastError ?? member.activity)
-                                ? (member.lastError ?? member.activity)
-                                : doneSummary ?? statusLabel}
-                            </span>
-                            {shortModel && (
-                              <span className="shrink-0 rounded bg-muted/70 px-1 py-0.2 text-[9.5px] text-muted-foreground">
-                                {shortModel}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
+                    {workerPartition.primary.map((member) => (
+                      <SwarmWorkerCard
+                        key={member.name}
+                        member={member}
+                        allTickets={allTickets}
+                        postCount={postCounts.get(member.name.toLowerCase()) ?? 0}
+                        isSelected={selectedAgent === member.name}
+                        onSelect={() => handleSelectAgent(selectedAgent === member.name ? null : member.name)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {workerPartition.archived.length > 0 && (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      aria-expanded={archiveExpanded}
+                      onClick={() => setArchiveExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      <span>{archiveExpanded ? "▾" : "▸"}</span>
+                      <span>Archive (+{workerPartition.archived.length})</span>
+                    </button>
+                    {archiveExpanded && (
+                      <div
+                        className="grid gap-1.5"
+                        style={{ gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))" }}
+                      >
+                        {workerPartition.archived.map((member) => (
+                          <SwarmWorkerCard
+                            key={member.name}
+                            member={member}
+                            allTickets={allTickets}
+                            postCount={postCounts.get(member.name.toLowerCase()) ?? 0}
+                            isSelected={selectedAgent === member.name}
+                            onSelect={() => handleSelectAgent(selectedAgent === member.name ? null : member.name)}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1701,7 +2163,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
           </section>
         ) : (
           <section className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-medium text-muted-foreground">
               <div className="flex flex-wrap items-center gap-1.5">
                 <div className="inline-flex rounded border border-border bg-card p-0.5 text-[10px] font-normal">
                   <button
@@ -1729,6 +2191,17 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                     Feed ({visibleFeedMessages.length})
                   </button>
                 </div>
+                {activeFilterGroup && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedWorkstreamId(null)}
+                    className="inline-flex max-w-[180px] items-center gap-1 rounded-full border border-border bg-accent px-1.5 py-0.5 text-[10px] font-normal text-foreground hover:bg-muted"
+                    title="Clear workstream filter"
+                  >
+                    <span className="truncate">{activeFilterGroup.title}</span>
+                    <span aria-hidden="true">×</span>
+                  </button>
+                )}
                 {selectedAgent && (
                   <button
                     type="button"
@@ -1746,7 +2219,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   </span>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 {boardMode === "tasks" && (
                   <div className="inline-flex rounded border border-border bg-card p-0.5 text-[10px] font-normal">
                     {(
@@ -1777,7 +2250,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   onClick={() =>
                     setExpandAllSignal((prev) => ({ epoch: prev.epoch + 1, expanded: !prev.expanded }))
                   }
-                  className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="rounded px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   title={expandAllSignal.expanded ? "Collapse all posts" : "Expand all posts"}
                 >
                   {expandAllSignal.expanded ? "Collapse all" : "Expand all"}
@@ -1785,7 +2258,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                 <button
                   type="button"
                   onClick={() => setNewestFirst((prev) => !prev)}
-                  className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="rounded px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   title={newestFirst ? "Sorted newest first (click for oldest first)" : "Sorted oldest first (click for newest first)"}
                 >
                   {newestFirst ? "Newest ↓" : "Oldest ↑"}
@@ -1796,13 +2269,17 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
             {boardMode === "feed" ? (
               visibleFeedMessages.length === 0 ? (
                 <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
-                  {selectedAgent ? `No posts involving @${selectedAgent} yet.` : "No board posts yet."}
+                  {selectedAgent
+                    ? `No posts involving @${selectedAgent} yet.`
+                    : activeFilterGroup
+                      ? `No posts in ${activeFilterGroup.title} yet.`
+                      : "No board posts yet."}
                 </div>
               ) : (
                 <div className="space-y-1.5">
                   {visibleFeedMessages.map((msg, idx) => {
                     const dateKey = extractMessageDateKey(msg.time);
-                    const showDivider = dateKey !== null && dateKey !== lastDateKey;
+                    const showDivider = showFeedDateDividers && dateKey !== null && dateKey !== lastDateKey;
                     if (dateKey !== null) lastDateKey = dateKey;
                     return (
                       <div key={`${msg.seq}-${msg.agent}-${idx}`} className="space-y-1.5">
@@ -1817,7 +2294,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                           msg={msg}
                           knownNames={knownNames}
                           selectedAgent={selectedAgent}
-                          onSelectAgent={setSelectedAgent}
+                          onSelectAgent={handleSelectAgent}
                           expandAllSignal={expandAllSignal}
                         />
                       </div>
@@ -1829,16 +2306,18 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
                 {selectedAgent
                   ? `No tickets involving @${selectedAgent} yet.`
-                  : ticketFilter !== "all"
-                    ? `No ${ticketFilter} tickets.`
-                    : "No board posts yet."}
+                  : activeFilterGroup
+                    ? `No tickets in ${activeFilterGroup.title}.`
+                    : ticketFilter !== "all"
+                      ? `No ${ticketFilter} tickets.`
+                      : "No board posts yet."}
               </div>
             ) : (
               <div className="space-y-2">
                 {visibleTickets.map(({ ticket, status }, idx) => {
                   const leadMsg = ticket.task ?? ticket.replies[0] ?? null;
                   const dateKey = leadMsg ? extractMessageDateKey(leadMsg.time) : null;
-                  const showDivider = dateKey !== null && dateKey !== lastDateKey;
+                  const showDivider = showTicketDateDividers && dateKey !== null && dateKey !== lastDateKey;
                   if (dateKey !== null) lastDateKey = dateKey;
                   return (
                     <div key={`${ticket.id}-${idx}`} className="space-y-2">
@@ -1855,7 +2334,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                         membersByName={membersByName}
                         knownNames={knownNames}
                         selectedAgent={selectedAgent}
-                        onSelectAgent={setSelectedAgent}
+                        onSelectAgent={handleSelectAgent}
                         expandAllSignal={expandAllSignal}
                       />
                     </div>
@@ -1916,17 +2395,20 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
   });
 
   const data = query.data;
-  if (!data?.exists) return null;
+  const summaryText = useMemo(() => {
+    if (!data?.exists) return null;
+    const tickets = buildBoardTickets(data.messages, data.members);
+    return formatSwarmHeaderSummary({
+      members: data.members,
+      tickets,
+      totalMessages: data.totalMessages,
+      screenshotCount: data.screenshots.length,
+    });
+  }, [data]);
+
+  if (!data?.exists || !summaryText) return null;
 
   const live = isSwarmLive(data);
-  const workingCount = data.members.filter((member) => {
-    const state = resolveSwarmMemberState(member);
-    return state === "working" || state === "thinking";
-  }).length;
-  const activeCount = data.members.filter((member) => !member.killed).length;
-  const statusLabel = workingCount > 0 ? `${workingCount} working` : `${activeCount} active`;
-  const postLabel = data.totalMessages === 1 ? "1 post" : `${data.totalMessages} posts`;
-  const shotCount = data.screenshots.length;
 
   return (
     <button
@@ -1941,8 +2423,7 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
         {data.title ?? "Swarm"}
       </span>
       <span className="shrink-0 text-muted-foreground">
-        · {statusLabel} · {postLabel}
-        {shotCount > 0 ? ` · ${shotCount} ${shotCount === 1 ? "shot" : "shots"}` : ""}
+        · {summaryText}
       </span>
     </button>
   );

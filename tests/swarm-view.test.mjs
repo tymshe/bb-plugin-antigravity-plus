@@ -2,10 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildBoardTickets,
+  buildSwarmFilterGroups,
   classifyBoardTicketStatus,
   classifyMessageTag,
   computePlanThreadProgress,
   computeSwarmProgress,
+  computeSwarmWaterfall,
+  countPostsByAgent,
   extractMessageDateKey,
   extractMessageRecipients,
   extractMessageSummaryLine,
@@ -14,13 +17,17 @@ import {
   formatDurationCompact,
   formatMemberStatusLabel,
   formatStepCount,
+  formatSwarmHeaderSummary,
   getLatestDoneSummaryForAgent,
+  hasMultipleDates,
   isBlockedStatusMessage,
   isDoneStatusMessage,
   isSwarmLive,
+  partitionSwarmWorkers,
   resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
+  sortSwarmWorkersByPriority,
   stripLeadingDoneTag,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
@@ -373,4 +380,221 @@ test("resolveSwarmMemberDisplayState, extractMessageRecipients, extractMessageSu
     done: 1,
     total: 2,
   });
+});
+
+test("sortSwarmWorkersByPriority and partitionSwarmWorkers prioritize active/errored workers and fold killed waves only while live", () => {
+  const stoppedA = member({ name: "alpha-stopped", killed: true, phase: "STOPPED" });
+  const doneB = member({ name: "beta-done", turnEnded: true });
+  const waitingC = member({ name: "gamma-waiting", turnEnded: true });
+  const thinkingD = member({ name: "delta-thinking", turnEnded: false, activityKind: "thinking" });
+  const workingE = member({ name: "epsilon-working", turnEnded: false, activityKind: "tool" });
+  const errorF = member({ name: "zeta-error", lastError: "Timed out" });
+  const workingA = member({ name: "aardvark-working", turnEnded: false, activityKind: "tool" });
+
+  const tickets = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@beta-done run audit", { kind: "brief" }),
+      msg(2, "beta-done", "@coordinator [done] finished"),
+    ],
+    [stoppedA, doneB, waitingC, thinkingD, workingE, errorF, workingA],
+  );
+
+  const unsorted = [stoppedA, doneB, waitingC, thinkingD, workingE, errorF, workingA];
+  const sorted = sortSwarmWorkersByPriority(unsorted, tickets);
+  assert.deepEqual(
+    sorted.map((m) => m.name),
+    [
+      "zeta-error",
+      "aardvark-working",
+      "epsilon-working",
+      "delta-thinking",
+      "gamma-waiting",
+      "beta-done",
+      "alpha-stopped",
+    ],
+  );
+  // Original array must remain unmodified.
+  assert.equal(unsorted[0].name, "alpha-stopped");
+
+  // With live/done workers present, killed workers fold into Archive.
+  const mixed = partitionSwarmWorkers(sorted, tickets);
+  assert.equal(mixed.primary.length, 6);
+  assert.deepEqual(mixed.archived.map((m) => m.name), ["alpha-stopped"]);
+
+  // When every worker is stopped (e.g. completed swarm), keep all workers visible instead of archiving everything.
+  const allStopped = partitionSwarmWorkers(
+    [stoppedA, member({ name: "other-stopped", killed: true, phase: "STOPPED" })],
+    tickets,
+  );
+  assert.equal(allStopped.primary.length, 2);
+  assert.equal(allStopped.archived.length, 0);
+});
+
+test("countPostsByAgent, hasMultipleDates, buildSwarmFilterGroups, and formatSwarmHeaderSummary power board navigation and counts", () => {
+  const counts = countPostsByAgent([
+    msg(1, "coordinator", "@core-runtime-auditor audit", { kind: "brief" }),
+    msg(2, "core-runtime-auditor", "@coordinator [done] report"),
+    msg(3, "Core-Runtime-Auditor", "@opus-reviewer extra note"),
+  ]);
+  assert.equal(counts.get("core-runtime-auditor"), 2);
+  assert.equal(counts.get("coordinator"), 1);
+
+  assert.equal(hasMultipleDates([]), false);
+  assert.equal(hasMultipleDates([null, "2026-12-09 11:37:28", "2026-12-09 11:56:18"]), false);
+  assert.equal(hasMultipleDates(["2026-12-09 23:55:00", "2026-12-10 00:02:00"]), true);
+
+  const filterGroups = buildSwarmFilterGroups(
+    {
+      goalTitle: "Audit",
+      goalLine: null,
+      tasks: {},
+      threads: [
+        { id: "ui", title: "UI & Curriculum", goal: "Check walls", tasks: ["ui-ux-auditor", "UI-UX-Auditor", "curriculum-auditor"] },
+      ],
+    },
+    [{ id: "ws1", title: "Review", owners: ["opus-reviewer"], state: "done", note: "Wave 2" }],
+  );
+  assert.equal(filterGroups.length, 2);
+  assert.equal(filterGroups[0].id, "plan:ui");
+  assert.deepEqual(filterGroups[0].agents, ["ui-ux-auditor", "curriculum-auditor"]);
+  assert.equal(filterGroups[0].agentSetLower.has("ui-ux-auditor"), true);
+  assert.equal(filterGroups[1].id, "ws:ws1");
+  assert.deepEqual(filterGroups[1].agents, ["opus-reviewer"]);
+
+  // Dune synthesis state: coordinator working while all 7 workers finished and were stopped.
+  const coordWorking = member({ name: "coordinator", role: "coordinator", turnEnded: false, activityKind: "tool" });
+  const w1Stopped = member({ name: "ui-ux-auditor", killed: true, phase: "STOPPED" });
+  const w2Stopped = member({ name: "opus-reviewer", killed: true, phase: "STOPPED" });
+  const doneTickets = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@ui-ux-auditor audit", { kind: "brief" }),
+      msg(2, "ui-ux-auditor", "@coordinator [done] w1"),
+      msg(3, "coordinator", "@opus-reviewer review", { kind: "brief" }),
+      msg(4, "opus-reviewer", "@coordinator [done] w2"),
+    ],
+    [coordWorking, w1Stopped, w2Stopped],
+  );
+  assert.equal(
+    formatSwarmHeaderSummary({
+      members: [coordWorking, w1Stopped, w2Stopped],
+      tickets: doneTickets,
+      totalMessages: 15,
+      screenshotCount: 0,
+    }),
+    "Coordinator working · 2/2 done · 15 posts",
+  );
+
+  // Completed swarm with screenshots and idle coordinator.
+  const coordIdle = member({ name: "coordinator", role: "coordinator", turnEnded: true });
+  assert.equal(
+    formatSwarmHeaderSummary({
+      members: [coordIdle, w1Stopped, w2Stopped],
+      tickets: doneTickets,
+      totalMessages: 15,
+      screenshotCount: 2,
+    }),
+    "2/2 done · 15 posts · 2 shots",
+  );
+
+  // Mid-run with errors and active workers.
+  const wErr = member({ name: "bad-worker", lastError: "crash" });
+  const wRun = member({ name: "busy-worker", turnEnded: false, activityKind: "tool" });
+  const wWait = member({ name: "idle-worker", turnEnded: true });
+  assert.equal(
+    formatSwarmHeaderSummary({
+      members: [coordIdle, wErr, wRun, wWait],
+      tickets: [],
+      totalMessages: 3,
+      screenshotCount: 0,
+    }),
+    "1 error · 1 working · 1 waiting · 3 posts",
+  );
+});
+
+test("computeSwarmWaterfall models parallel Wave 1, follow-up ticks, Wave 2, live edge, and degenerate timestamps", () => {
+  const baseMs = Date.parse("2026-12-09T11:37:00Z");
+  const nowDate = new Date(2026, 11, 9, 12, 0, 0);
+  const w1 = member({ name: "core-runtime-auditor", killed: true, phase: "STOPPED" });
+  const w2 = member({ name: "opus-reviewer", killed: true, phase: "STOPPED" });
+  const membersByName = new Map([
+    [w1.name, w1],
+    [w2.name, w2],
+  ]);
+
+  const tickets = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@core-runtime-auditor audit runtime", {
+        kind: "brief",
+        time: "2026-12-09 11:37:00",
+        timeMs: baseMs,
+      }),
+      msg(2, "core-runtime-auditor", "@coordinator [done] runtime findings", {
+        time: "2026-12-09 11:44:00",
+        timeMs: baseMs + 7 * 60_000,
+      }),
+      msg(3, "core-runtime-auditor", "@coordinator @opus-reviewer cross-check follow-up", {
+        time: "2026-12-09 11:47:00",
+        timeMs: baseMs + 10 * 60_000,
+      }),
+      msg(4, "coordinator", "@opus-reviewer wave 2 challenge", {
+        kind: "brief",
+        time: "2026-12-09 11:47:00",
+        timeMs: baseMs + 10 * 60_000,
+      }),
+      msg(5, "opus-reviewer", "@coordinator [done] synthesis complete", {
+        time: "2026-12-09 11:57:00",
+        timeMs: baseMs + 20 * 60_000,
+      }),
+    ],
+    [member({ name: "coordinator", role: "coordinator" }), w1, w2],
+  );
+
+  const waterfall = computeSwarmWaterfall(tickets, membersByName, baseMs + 30 * 60_000, nowDate);
+  assert.ok(waterfall);
+  assert.equal(waterfall.hasLiveBar, false);
+  assert.equal(waterfall.startLabel, "11:37:00");
+  assert.equal(waterfall.endLabel, "11:57:00");
+  assert.equal(waterfall.totalDurationLabel, "20m");
+  assert.equal(waterfall.bars.length, 2);
+
+  // Wave 1 bar starts at 0%, spans 7/20 = 35%, and carries follow-up tick #3 at 10/20 = 50%.
+  assert.equal(waterfall.bars[0].agent, "core-runtime-auditor");
+  assert.equal(waterfall.bars[0].state, "done");
+  assert.equal(waterfall.bars[0].startPct, 0);
+  assert.equal(waterfall.bars[0].widthPct, 35);
+  assert.equal(waterfall.bars[0].durationLabel, "7m");
+  assert.equal(waterfall.bars[0].ticks.length, 1);
+  assert.equal(waterfall.bars[0].ticks[0].seq, 3);
+  assert.equal(waterfall.bars[0].ticks[0].pct, 50);
+
+  // Wave 2 bar starts at 50% and runs to 100% (width 50%).
+  assert.equal(waterfall.bars[1].agent, "opus-reviewer");
+  assert.equal(waterfall.bars[1].startPct, 50);
+  assert.equal(waterfall.bars[1].widthPct, 50);
+  assert.equal(waterfall.bars[1].durationLabel, "10m");
+
+  // Active live worker extends to nowMs and marks endLabel as "Now".
+  const liveWorker = member({ name: "live-worker", turnEnded: false, activityKind: "tool" });
+  const liveTickets = buildBoardTickets(
+    [msg(1, "coordinator", "@live-worker run checks", { kind: "brief", time: "2026-12-09 11:37:00", timeMs: baseMs })],
+    [member({ name: "coordinator", role: "coordinator" }), liveWorker],
+  );
+  const liveWaterfall = computeSwarmWaterfall(
+    liveTickets,
+    new Map([[liveWorker.name, liveWorker]]),
+    baseMs + 90_000,
+    nowDate,
+  );
+  assert.ok(liveWaterfall);
+  assert.equal(liveWaterfall.hasLiveBar, true);
+  assert.equal(liveWaterfall.endLabel, "Now");
+  assert.equal(liveWaterfall.bars[0].state, "working");
+  assert.equal(liveWaterfall.bars[0].durationLabel, "1m 30s");
+
+  // Missing timestamps return null gracefully.
+  const untimed = buildBoardTickets(
+    [msg(1, "coordinator", "@live-worker no timestamp", { kind: "brief", time: null, timeMs: null })],
+    [liveWorker],
+  );
+  assert.equal(computeSwarmWaterfall(untimed, new Map([[liveWorker.name, liveWorker]])), null);
 });

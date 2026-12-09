@@ -4,6 +4,7 @@ import {
   type SwarmMember,
   type SwarmMessage,
   type SwarmPlan,
+  type SwarmWorkstream,
 } from "./swarm-contract.ts";
 
 export type SwarmMemberState = "working" | "thinking" | "waiting" | "error" | "stopped";
@@ -591,4 +592,435 @@ export function formatDurationCompact(startMs: number | null, endMs: number | nu
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+const WORKER_DISPLAY_PRIORITY: Record<SwarmMemberDisplayState, number> = {
+  error: 0,
+  working: 1,
+  thinking: 2,
+  waiting: 3,
+  done: 4,
+  stopped: 5,
+};
+
+/** Orders workers by live operational urgency (Errors -> Working -> Thinking -> Waiting -> Done -> Stopped). */
+export function sortSwarmWorkersByPriority(
+  workers: readonly SwarmMember[],
+  tickets: readonly SwarmBoardTicket[],
+): SwarmMember[] {
+  return [...workers].sort((a, b) => {
+    const rankA = WORKER_DISPLAY_PRIORITY[resolveSwarmMemberDisplayState(a, tickets)];
+    const rankB = WORKER_DISPLAY_PRIORITY[resolveSwarmMemberDisplayState(b, tickets)];
+    if (rankA !== rankB) return rankA - rankB;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/**
+ * Partitions priority-sorted workers into primary cards and an optional Archive group.
+ * Stopped workers only fold into Archive when live or waiting/done workers are still present,
+ * so a completed swarm keeps all finished workers directly visible.
+ */
+export function partitionSwarmWorkers(
+  sortedWorkers: readonly SwarmMember[],
+  tickets: readonly SwarmBoardTicket[],
+): { primary: SwarmMember[]; archived: SwarmMember[] } {
+  const activeOrDone: SwarmMember[] = [];
+  const stopped: SwarmMember[] = [];
+  for (const worker of sortedWorkers) {
+    if (resolveSwarmMemberDisplayState(worker, tickets) === "stopped") {
+      stopped.push(worker);
+    } else {
+      activeOrDone.push(worker);
+    }
+  }
+  if (activeOrDone.length === 0 || stopped.length === 0) {
+    return { primary: [...sortedWorkers], archived: [] };
+  }
+  return { primary: activeOrDone, archived: stopped };
+}
+
+/** Counts board posts authored by each agent (keyed by lowercase agent name). */
+export function countPostsByAgent(messages: readonly SwarmMessage[]): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  for (const msg of messages) {
+    const lower = msg.agent.toLowerCase();
+    counts.set(lower, (counts.get(lower) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Returns true only when timestamps span more than one distinct calendar day. */
+export function hasMultipleDates(times: readonly (string | null)[]): boolean {
+  let firstDate: string | null = null;
+  for (const time of times) {
+    const dateKey = extractMessageDateKey(time);
+    if (!dateKey) continue;
+    if (firstDate === null) {
+      firstDate = dateKey;
+    } else if (dateKey !== firstDate) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface SwarmFilterGroup {
+  id: string;
+  kind: "plan" | "workstream";
+  title: string;
+  goal: string | null;
+  state: string | null;
+  agents: string[];
+  agentSetLower: ReadonlySet<string>;
+}
+
+/** Unifies plan.json thread groups and view.json workstreams into interactive filter targets. */
+export function buildSwarmFilterGroups(
+  plan: SwarmPlan | null,
+  workstreams: readonly SwarmWorkstream[],
+): SwarmFilterGroup[] {
+  const groups: SwarmFilterGroup[] = [];
+  for (const thread of plan?.threads ?? []) {
+    const agents: string[] = [];
+    const agentSetLower = new Set<string>();
+    for (const agent of thread.tasks) {
+      const lower = agent.toLowerCase();
+      if (agentSetLower.has(lower)) continue;
+      agentSetLower.add(lower);
+      agents.push(agent);
+    }
+    groups.push({
+      id: `plan:${thread.id}`,
+      kind: "plan",
+      title: thread.title,
+      goal: thread.goal,
+      state: null,
+      agents,
+      agentSetLower,
+    });
+  }
+  for (const ws of workstreams) {
+    const agents: string[] = [];
+    const agentSetLower = new Set<string>();
+    for (const owner of ws.owners) {
+      const lower = owner.toLowerCase();
+      if (agentSetLower.has(lower)) continue;
+      agentSetLower.add(lower);
+      agents.push(owner);
+    }
+    groups.push({
+      id: `ws:${ws.id}`,
+      kind: "workstream",
+      title: ws.title,
+      goal: ws.note,
+      state: ws.state,
+      agents,
+      agentSetLower,
+    });
+  }
+  return groups;
+}
+
+/** Formats plain-language Swarm status counts for the top header and context bar. */
+export function formatSwarmHeaderSummary(input: {
+  members: readonly SwarmMember[];
+  tickets: readonly SwarmBoardTicket[];
+  totalMessages: number;
+  screenshotCount: number;
+}): string {
+  const { members, tickets, totalMessages, screenshotCount } = input;
+  const membersByName = new Map(members.map((m) => [m.name, m]));
+  const coordinator =
+    members.find((m) => m.role === "coordinator" || m.name.toLowerCase() === "coordinator") ?? null;
+  const workers = members.filter((m) => m !== coordinator);
+  const progress = computeSwarmProgress(tickets, membersByName);
+
+  const coordState = coordinator ? resolveSwarmMemberState(coordinator) : null;
+  let errorCount = coordState === "error" ? 1 : 0;
+  let workerWorking = 0;
+  let workerWaiting = 0;
+  let workerDone = 0;
+  let activeMembers = coordState !== null && coordState !== "stopped" ? 1 : 0;
+
+  for (const worker of workers) {
+    const state = resolveSwarmMemberDisplayState(worker, tickets);
+    if (state !== "stopped") activeMembers += 1;
+    if (state === "error") errorCount += 1;
+    else if (state === "working" || state === "thinking") workerWorking += 1;
+    else if (state === "waiting") workerWaiting += 1;
+    else if (state === "done") workerDone += 1;
+  }
+
+  const parts: string[] = [];
+  if (errorCount > 0) {
+    parts.push(`${errorCount} ${errorCount === 1 ? "error" : "errors"}`);
+  }
+  if (workerWorking > 0) {
+    parts.push(`${workerWorking} working`);
+    if (workerWaiting > 0 && progress.done === 0) {
+      parts.push(`${workerWaiting} waiting`);
+    }
+  } else if (coordState === "working" || coordState === "thinking") {
+    parts.push("Coordinator working");
+  } else if (workerWaiting > 0 && progress.total === 0) {
+    parts.push(`${workerWaiting} waiting`);
+  }
+
+  if (progress.total > 0) {
+    if (progress.done > 0) {
+      parts.push(`${progress.done}/${progress.total} done`);
+    } else if (workerWorking === 0 && coordState !== "working" && coordState !== "thinking") {
+      parts.push(`${progress.total} ${progress.total === 1 ? "task" : "tasks"}`);
+    }
+  } else if (parts.length === 0) {
+    if (workerDone > 0) {
+      parts.push(`${workerDone} done`);
+    } else if (activeMembers > 0) {
+      parts.push(`${activeMembers} active`);
+    } else if (members.length > 0) {
+      parts.push(`${members.length} stopped`);
+    }
+  }
+
+  parts.push(`${totalMessages} ${totalMessages === 1 ? "post" : "posts"}`);
+  if (screenshotCount > 0) {
+    parts.push(`${screenshotCount} ${screenshotCount === 1 ? "shot" : "shots"}`);
+  }
+  return parts.join(" · ");
+}
+
+export interface SwarmWaterfallTick {
+  seq: number;
+  pct: number;
+  label: string;
+  timeLabel: string | null;
+}
+
+export interface SwarmWaterfallBar {
+  ticketId: string;
+  agent: string;
+  state: "done" | "working" | "thinking" | "waiting" | "error";
+  startMs: number;
+  endMs: number;
+  startPct: number;
+  widthPct: number;
+  durationLabel: string | null;
+  ticks: SwarmWaterfallTick[];
+  isLive: boolean;
+}
+
+export interface SwarmWaterfallModel {
+  minMs: number;
+  maxMs: number;
+  startLabel: string | null;
+  endLabel: string | null;
+  totalDurationLabel: string | null;
+  hasLiveBar: boolean;
+  bars: SwarmWaterfallBar[];
+}
+
+function formatMsClock(ms: number, now = new Date()): string {
+  const date = new Date(ms);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  if (localDateKey(date) === localDateKey(now)) {
+    return `${hh}:${mm}:${ss}`;
+  }
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hh}:${mm}:${ss}`;
+}
+
+/**
+ * Computes normalized wave-timing bars for ticketized worker runs, including follow-up reply ticks.
+ * Returns null when no tickets carry valid timestamps.
+ */
+export function computeSwarmWaterfall(
+  tickets: readonly SwarmBoardTicket[],
+  membersByName: ReadonlyMap<string, SwarmMember>,
+  nowMs = Date.now(),
+  nowDate = new Date(nowMs),
+): SwarmWaterfallModel | null {
+  const membersByLower = new Map<string, SwarmMember>();
+  for (const [name, member] of membersByName) {
+    membersByLower.set(name.toLowerCase(), member);
+  }
+
+  interface RawBar {
+    ticketId: string;
+    firstSeq: number;
+    agent: string;
+    state: SwarmWaterfallBar["state"];
+    startMs: number;
+    endMs: number;
+    startTimeText: string | null;
+    endTimeText: string | null;
+    isLive: boolean;
+    rawTicks: Array<{
+      seq: number;
+      timeMs: number;
+      timeText: string | null;
+      label: string;
+      timeLabel: string | null;
+    }>;
+  }
+
+  const rawBars: RawBar[] = [];
+  let minMs = Number.POSITIVE_INFINITY;
+  let maxMs = Number.NEGATIVE_INFINITY;
+  let earliestTimeText: string | null = null;
+  let latestTimeText: string | null = null;
+  let hasLiveBar = false;
+
+  for (const ticket of tickets) {
+    if (!ticket.task || !ticket.targetAgent) continue;
+    const startMs = ticket.task.timeMs;
+    if (startMs === null || !Number.isFinite(startMs)) continue;
+
+    const status = classifyBoardTicketStatus(ticket, membersByName);
+    const member = membersByLower.get(ticket.targetAgent.toLowerCase());
+    const memberState = member ? resolveSwarmMemberState(member) : null;
+    const doneReply = ticket.replies.find((reply) => isDoneStatusMessage(reply)) ?? null;
+
+    let latestReply: SwarmMessage | null = null;
+    for (const reply of ticket.replies) {
+      if (reply.timeMs !== null && Number.isFinite(reply.timeMs)) {
+        if (!latestReply || (latestReply.timeMs ?? -1) <= reply.timeMs) {
+          latestReply = reply;
+        }
+      }
+    }
+
+    let endMs = startMs;
+    let endTimeText: string | null = ticket.task.time;
+    let isLive = false;
+    let state: SwarmWaterfallBar["state"] = "waiting";
+
+    if (doneReply && doneReply.timeMs !== null && Number.isFinite(doneReply.timeMs) && doneReply.timeMs >= startMs) {
+      endMs = doneReply.timeMs;
+      endTimeText = doneReply.time;
+      state = "done";
+    } else if (status === "done") {
+      if (latestReply?.timeMs !== null && latestReply?.timeMs !== undefined && latestReply.timeMs >= startMs) {
+        endMs = latestReply.timeMs;
+        endTimeText = latestReply.time;
+      } else if (member?.lastActiveAtMs !== null && member?.lastActiveAtMs !== undefined && member.lastActiveAtMs >= startMs) {
+        endMs = member.lastActiveAtMs;
+        endTimeText = null;
+      }
+      state = "done";
+    } else {
+      isLive = memberState === "working" || memberState === "thinking";
+      state =
+        memberState === "error"
+          ? "error"
+          : memberState === "working"
+            ? "working"
+            : memberState === "thinking"
+              ? "thinking"
+              : "waiting";
+      if (latestReply?.timeMs !== null && latestReply?.timeMs !== undefined && latestReply.timeMs > endMs) {
+        endMs = latestReply.timeMs;
+        endTimeText = latestReply.time;
+      }
+      if (member?.lastActiveAtMs !== null && member?.lastActiveAtMs !== undefined && member.lastActiveAtMs > endMs) {
+        endMs = member.lastActiveAtMs;
+        endTimeText = null;
+      }
+      if (isLive && Number.isFinite(nowMs) && nowMs > endMs) {
+        endMs = nowMs;
+        endTimeText = null;
+      }
+    }
+
+    const rawTicks: RawBar["rawTicks"] = [];
+    for (const reply of ticket.replies) {
+      if (reply === doneReply) continue;
+      if (reply.timeMs === null || !Number.isFinite(reply.timeMs)) continue;
+      const summary = extractMessageSummaryLine(reply.text, { maxLen: 80 });
+      rawTicks.push({
+        seq: reply.seq,
+        timeMs: reply.timeMs,
+        timeText: reply.time,
+        label: summary || `Reply #${reply.seq}`,
+        timeLabel: formatBoardTime(reply.time, nowDate),
+      });
+    }
+
+    if (startMs < minMs) {
+      minMs = startMs;
+      earliestTimeText = ticket.task.time;
+    }
+    if (endMs > maxMs) {
+      maxMs = endMs;
+      latestTimeText = endTimeText;
+    }
+    for (const tick of rawTicks) {
+      if (tick.timeMs < minMs) {
+        minMs = tick.timeMs;
+        earliestTimeText = tick.timeText;
+      }
+      if (tick.timeMs > maxMs) {
+        maxMs = tick.timeMs;
+        latestTimeText = tick.timeText;
+      }
+    }
+    if (isLive) hasLiveBar = true;
+
+    rawBars.push({
+      ticketId: ticket.id,
+      firstSeq: ticket.firstSeq,
+      agent: ticket.targetAgent,
+      state,
+      startMs,
+      endMs,
+      startTimeText: ticket.task.time,
+      endTimeText,
+      isLive,
+      rawTicks,
+    });
+  }
+
+  if (rawBars.length === 0 || !Number.isFinite(minMs) || !Number.isFinite(maxMs)) {
+    return null;
+  }
+
+  rawBars.sort((a, b) => (a.startMs !== b.startMs ? a.startMs - b.startMs : a.firstSeq - b.firstSeq));
+
+  const spanMs = Math.max(1, maxMs - minMs);
+  const bars: SwarmWaterfallBar[] = rawBars.map((raw) => {
+    const startPct = Math.min(98, Math.max(0, ((raw.startMs - minMs) / spanMs) * 100));
+    const rawWidthPct = ((raw.endMs - raw.startMs) / spanMs) * 100;
+    const widthPct = Math.min(100 - startPct, Math.max(2, rawWidthPct));
+    const ticks: SwarmWaterfallTick[] = raw.rawTicks.map((tick) => ({
+      seq: tick.seq,
+      pct: Math.min(100, Math.max(0, ((tick.timeMs - minMs) / spanMs) * 100)),
+      label: tick.label,
+      timeLabel: tick.timeLabel,
+    }));
+    return {
+      ticketId: raw.ticketId,
+      agent: raw.agent,
+      state: raw.state,
+      startMs: raw.startMs,
+      endMs: raw.endMs,
+      startPct: Number(startPct.toFixed(2)),
+      widthPct: Number(widthPct.toFixed(2)),
+      durationLabel: formatDurationCompact(raw.startMs, raw.endMs),
+      ticks,
+      isLive: raw.isLive,
+    };
+  });
+
+  return {
+    minMs,
+    maxMs,
+    startLabel: formatBoardTime(earliestTimeText, nowDate) ?? formatMsClock(minMs, nowDate),
+    endLabel: hasLiveBar ? "Now" : (formatBoardTime(latestTimeText, nowDate) ?? formatMsClock(maxMs, nowDate)),
+    totalDurationLabel: formatDurationCompact(minMs, maxMs),
+    hasLiveBar,
+    bars,
+  };
 }
