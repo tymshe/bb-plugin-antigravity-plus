@@ -937,28 +937,90 @@ test('filters swarm worker tool calls out of the main timeline and emits collaps
     toClient.length = 0;
 
     // 4. When worker posts [done] on board.jsonl, a single paired swarm_worker_result card emits on board activity/turn end.
+    // Prose mentioning "blocked" without an anchored [blocked] tag and 200-asterisk separator lines must neither emit nor hang.
     writeFileSync(
       join(swarmDir, 'board.jsonl'),
       [
         JSON.stringify({ seq: 1, agent: 'coordinator', text: '@ui-auditor Audit UI', kind: 'brief' }),
-        JSON.stringify({ seq: 2, agent: 'ui-auditor', text: '@coordinator starting now' }),
-        JSON.stringify({ seq: 3, agent: 'ui-auditor', text: '@coordinator [done] **UI audit complete**\n1. Finding A' }),
+        JSON.stringify({ seq: 2, agent: 'ui-auditor', text: '@coordinator progress: nothing is blocked, continuing' }),
+        JSON.stringify({ seq: 3, agent: 'ui-auditor', text: `@coordinator ${'*'.repeat(200)}\nStatus update` }),
+        JSON.stringify({ seq: 4, agent: 'ui-auditor', text: '@coordinator [done] **UI audit complete**\n1. Finding A' }),
+        JSON.stringify({ seq: 4, agent: 'ui-auditor', text: '@coordinator [blocked] Missing fixture' }),
       ].join('\n'),
     );
+    const t0 = performance.now();
     proxy.fromAgent(line({ id: 2, result: { stopReason: 'end_turn' } }));
+    assert.ok(performance.now() - t0 < 200, '200-asterisk board post must parse linearly without backtracking');
 
-    // Expect: tool_call(in_progress) + tool_call_update(completed) for #3, then prompt response id=2.
-    assert.equal(toClient.length, 3);
+    // Expect: paired cards for #4 [done] and duplicate-seq #4 [blocked] with distinct toolCallIds, then prompt response id=2.
+    assert.equal(toClient.length, 5);
     assert.equal(toClient[0].params.update.sessionUpdate, 'tool_call');
     assert.equal(toClient[0].params.update.name, 'swarm_worker_result');
     assert.equal(toClient[0].params.update.kind, 'read');
-    assert.equal(toClient[0].params.update.toolCallId, 'antigravity-swarm-result:3');
+    assert.match(toClient[0].params.update.toolCallId, /^antigravity-swarm-result:4-/);
     assert.equal(toClient[1].params.update.sessionUpdate, 'tool_call_update');
     assert.equal(toClient[1].params.update.status, 'completed');
     assert.match(toClient[1].params.update.content[0].content.text, /Finding A/);
-    assert.equal(toClient[2].id, 2);
+    assert.equal(toClient[2].params.update.rawInput.tag, 'blocked');
+    assert.notEqual(toClient[0].params.update.toolCallId, toClient[2].params.update.toolCallId);
+    assert.equal(toClient[4].id, 2);
 
-    // 5. Resuming an existing swarm seeds the cursor to latestSeq so historical [done] posts never replay.
+    // 4b. Out-of-turn worker frames (no prompt in flight) drop cleanly without emitting completion cards.
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 4, agent: 'ui-auditor', text: '@coordinator [done] **UI audit complete**' }),
+        JSON.stringify({ seq: 5, agent: 'ui-auditor', text: '@coordinator [done] Out-of-turn post' }),
+      ].join('\n'),
+    );
+    toClient.length = 0;
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: `${workerId}:call_out_of_turn`, name: 'read_file', kind: 'read', status: 'in_progress' },
+      },
+    }));
+    assert.equal(toClient.length, 0);
+
+    // 4c. /compact turns do not emit swarm completion cards on prompt end.
+    proxy.fromClient(line({ id: 3, method: 'session/prompt', params: { sessionId: coordId, prompt: [{ type: 'text', text: '/compact' }] } }));
+    toClient.length = 0;
+    proxy.fromAgent(line({ id: 3, result: { stopReason: 'end_turn' } }));
+    assert.deepEqual(toClient.map(m => m.id), [3]);
+
+    // 4d. Membership race: if a tool_call arrived before members.json listed the worker, its tool_call_update stays forwarded (no orphan).
+    const lateWorkerId = '44444444-4444-4444-8444-444444444444';
+    proxy.fromClient(line({ id: 4, method: 'session/prompt', params: { sessionId: coordId, prompt: [{ type: 'text', text: 'race test' }] } }));
+    toClient.length = 0;
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: `${lateWorkerId}:call_race_1`, name: 'run_command', kind: 'execute', status: 'in_progress' },
+      },
+    }));
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        members: {
+          coordinator: { role: 'coordinator', phase: 'RUNNING', killed: false, conversation_id: coordId },
+          'ui-auditor': { role: 'worker', phase: 'RUNNING', killed: false, conversation_id: workerId },
+          'late-worker': { role: 'worker', phase: 'RUNNING', killed: false, conversation_id: lateWorkerId },
+        },
+      }),
+    );
+    proxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call_update', toolCallId: `${lateWorkerId}:call_race_1`, name: 'run_command', kind: 'execute', status: 'completed' },
+      },
+    }));
+    assert.equal(toClient.filter(m => m.params?.update?.toolCallId === `${lateWorkerId}:call_race_1`).length, 2);
+
+    // 5. Resuming an existing swarm seeds the cursor to latestSeq so active read_board frames never replay historical [done] posts,
+    // while genuinely new [done] posts after resume still emit once.
     const toClientResume = [];
     const resumedProxy = new AgyAcpProxy({
       toAgent: () => {},
@@ -970,8 +1032,63 @@ test('filters swarm worker tool calls out of the main timeline and emits collaps
     resumedProxy.fromAgent(line({ id: 10, result: {} }));
     resumedProxy.fromClient(line({ id: 11, method: 'session/prompt', params: { sessionId: coordId, prompt: [{ type: 'text', text: 'follow up' }] } }));
     toClientResume.length = 0;
+    resumedProxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: coordId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'call_rb_resume', name: 'read_board', status: 'in_progress' },
+      },
+    }));
+    assert.equal(
+      toClientResume.filter(m => m.params?.update?.name === 'swarm_worker_result').length,
+      0,
+      'read_board after session/resume must not replay historical [done] posts',
+    );
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 5, agent: 'ui-auditor', text: '@coordinator [done] Old post' }),
+        JSON.stringify({ seq: 6, agent: 'ui-auditor', text: '@coordinator [done] Fresh post after resume' }),
+      ].join('\n'),
+    );
+    toClientResume.length = 0;
     resumedProxy.fromAgent(line({ id: 11, result: { stopReason: 'end_turn' } }));
-    assert.deepEqual(toClientResume.map(m => m.id), [11]);
+    assert.equal(
+      toClientResume.filter(m => m.params?.update?.name === 'swarm_worker_result' && m.params?.update?.status === 'completed').length,
+      1,
+    );
+
+    // 6. Proxy-side session/fork seeds the forked session cursor so copied board.jsonl does not replay historical cards.
+    const forkedId = '55555555-5555-4555-8555-555555555555';
+    const forkedSwarmDir = join(appDataDir, 'brain', forkedId, '.system_generated', 'swarm');
+    mkdirSync(forkedSwarmDir, { recursive: true });
+    writeFileSync(join(forkedSwarmDir, 'board.jsonl'), JSON.stringify({ seq: 6, agent: 'ui-auditor', text: '@coordinator [done] Copied history' }));
+    const toClientFork = [];
+    const toAgentFork = [];
+    const forkProxy = new AgyAcpProxy({
+      toAgent: l => toAgentFork.push(JSON.parse(l)),
+      toClient: l => toClientFork.push(JSON.parse(l)),
+      store: createInstructionStore(undefined),
+      appDataDir,
+      fork: () => forkedId,
+    });
+    forkProxy.fromClient(line({ id: 20, method: 'session/fork', params: { sessionId: coordId, cwd: '/work', mcpServers: [] } }));
+    const internalResume = toAgentFork.at(-1);
+    forkProxy.fromAgent(line({ id: internalResume.id, result: {} }));
+    forkProxy.fromClient(line({ id: 21, method: 'session/prompt', params: { sessionId: forkedId, prompt: [{ type: 'text', text: 'check fork' }] } }));
+    toClientFork.length = 0;
+    forkProxy.fromAgent(line({
+      method: 'session/update',
+      params: {
+        sessionId: forkedId,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'call_rb_fork', name: 'read_board', status: 'in_progress' },
+      },
+    }));
+    assert.equal(
+      toClientFork.filter(m => m.params?.update?.name === 'swarm_worker_result').length,
+      0,
+      'forked session must not replay copied historical board completions',
+    );
   } finally {
     rmSync(appDataDir, { recursive: true, force: true });
   }

@@ -1264,13 +1264,20 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
     }
 
     case "swarm_worker_result": {
-      const agent =
-        typeof rawInput.agent === "string" && rawInput.agent.trim() ? rawInput.agent.trim() : "worker";
+      const rawAgent =
+        typeof rawInput.agent === "string" ? rawInput.agent.replace(/\s+/g, " ").trim() : "";
+      const agent = !rawAgent
+        ? "worker"
+        : rawAgent.length > 64
+          ? `${rawAgent.slice(0, 61).trimEnd()}...`
+          : rawAgent;
       const tag = typeof rawInput.tag === "string" ? rawInput.tag.trim().toLowerCase() : "done";
       const seq =
         typeof rawInput.seq === "number" && Number.isSafeInteger(rawInput.seq) ? rawInput.seq : undefined;
       const summary =
-        typeof rawInput.summary === "string" && rawInput.summary.trim() ? rawInput.summary.trim() : undefined;
+        typeof rawInput.summary === "string" && rawInput.summary.replace(/\s+/g, " ").trim()
+          ? rawInput.summary.replace(/\s+/g, " ").trim()
+          : undefined;
       const isWarn = tag === "blocked" || tag === "stall";
       const labelText =
         tag === "blocked"
@@ -1278,9 +1285,8 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
           : tag === "stall"
             ? "Swarm worker stalled"
             : "Swarm worker finished";
-      const cardTitle = summary
-        ? `@${agent} · ${summary.length > 96 ? `${summary.slice(0, 93)}...` : summary}`
-        : `@${agent}`;
+      const rawTitle = summary ? `@${agent} · ${summary}` : `@${agent}`;
+      const cardTitle = rawTitle.length > 120 ? `${rawTitle.slice(0, 117).trimEnd()}...` : rawTitle;
       const detail = seq !== undefined ? `Board #${seq}` : undefined;
       const presentation: DialectPresentation = {
         label: { pending: labelText, completed: labelText },
@@ -1291,7 +1297,7 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
       return {
         kind: "tool_use",
         tool: "swarm_worker_result",
-        detail: summary ?? detail ?? null,
+        detail: summary ? truncatePresentationDetail(summary) : detail ?? null,
         presentation,
         item: {
           type: "tool",

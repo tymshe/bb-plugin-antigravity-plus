@@ -15,10 +15,13 @@ import {
   formatMemberStatusLabel,
   formatStepCount,
   getLatestDoneSummaryForAgent,
+  isBlockedStatusMessage,
+  isDoneStatusMessage,
   isSwarmLive,
   resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
+  stripLeadingDoneTag,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
 } from "../swarm-view.ts";
@@ -342,5 +345,32 @@ test("resolveSwarmMemberDisplayState, extractMessageRecipients, extractMessageSu
   assert.equal(formatDurationCompact(1_000, 435_000), "7m 14s");
   assert.equal(formatDurationCompact(0, 3_780_000), "1h 3m");
   assert.equal(formatDurationCompact(5_000, 1_000), null);
+  assert.equal(formatDurationCompact(5, 0), null);
   assert.equal(formatDurationCompact(null, 1_000), null);
+
+  // Edge cases from audit: linear asterisk matching, Unicode mentions, surrogate-safe slicing, degenerate models, deduped plan tasks.
+  const t0 = performance.now();
+  assert.equal(isDoneStatusMessage(msg(10, "worker-1", `@coordinator ${"*".repeat(200)}\nStatus`)), false);
+  assert.equal(isBlockedStatusMessage(msg(11, "worker-1", "@coordinator nothing is blocked here")), false);
+  assert.equal(isBlockedStatusMessage(msg(12, "worker-1", "@ünal [blocked] need key")), true);
+  assert.equal(isDoneStatusMessage(msg(13, "worker-1", "@ünal [done] finished")), true);
+  assert.ok(performance.now() - t0 < 50);
+
+  assert.equal(stripLeadingDoneTag("**[done]** W1 complete"), "W1 complete");
+  assert.equal(shortModelName("gemini-2.5-"), null);
+  assert.equal(shortModelName("-low"), null);
+
+  const emojiSummary = extractMessageSummaryLine("😀".repeat(20), { maxLen: 8 });
+  assert.equal(emojiSummary, "😀😀😀😀😀...");
+
+  const dedupeGroup = {
+    id: "g2",
+    title: "Case & Dedupe",
+    goal: null,
+    tasks: ["UI-UX-Auditor", "ui-ux-auditor", "opus-reviewer"],
+  };
+  assert.deepEqual(computePlanThreadProgress(dedupeGroup, tickets, new Map([[doneWorker.name, doneWorker], [waitingWorker.name, waitingWorker]])), {
+    done: 1,
+    total: 2,
+  });
 });

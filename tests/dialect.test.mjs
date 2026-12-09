@@ -1381,6 +1381,18 @@ test('swarm_worker_result classifies into collapsed native tool cards with read 
   assert.equal(blockedPres.label?.completed, 'Swarm worker blocked');
   assert.equal(blockedPres.icon?.glyph, 'AlertTriangle');
 
+  // Overlong agent names are capped cleanly in both args and title.
+  const longAgent = classifyToolCall({
+    toolCallId: 'antigravity-swarm-result:10',
+    sessionUpdate: 'tool_call_update',
+    name: 'swarm_worker_result',
+    kind: 'read',
+    status: 'completed',
+    rawInput: { agent: 'a'.repeat(500), seq: 10, tag: 'done', summary: 'ok' },
+  });
+  assert.ok(longAgent.item.args.agent.length <= 64);
+  assert.ok(deltaPresentationSchema.parse(longAgent.presentation).title.length <= 120);
+
   // toolIdentity preserves kind: "read" even when wire kind is omitted, preventing injected-tool binding.
   assert.deepEqual(
     toolIdentity({

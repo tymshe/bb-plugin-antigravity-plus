@@ -51,6 +51,7 @@ import {
   resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
+  stripLeadingDoneTag,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
   type SwarmBoardTicket,
@@ -448,7 +449,15 @@ function CollapsibleMessageBody({
       {header(toggleButton)}
       <div
         ref={bodyRef}
-        onClick={overflows && !expanded ? () => setExpanded(true) : undefined}
+        onClick={
+          overflows && !expanded
+            ? (event) => {
+                if (event.target instanceof Element && event.target.closest("a")) return;
+                if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
+                setExpanded(true);
+              }
+            : undefined
+        }
         style={isClamped ? { maxHeight: `${maxHeightPx}px` } : undefined}
         className={`${SWARM_MD_WRAPPER_CLASS} ${toneClass} ${
           isClamped ? "relative cursor-pointer overflow-hidden" : ""
@@ -652,7 +661,7 @@ function SwarmBoardTicketCard({
                 ? stripLeadingTargetMention(reply.text, recipients[0]!)
                 : reply.text;
             if (isDoneStatusMessage(reply)) {
-              cleanedReply = cleanedReply.replace(/^\s*(?:\*\*|\*|`|_)*\[done\](?:\*\*|\*|`|_)*[:,]?\s*/i, "");
+              cleanedReply = stripLeadingDoneTag(cleanedReply);
             }
             return (
               <div

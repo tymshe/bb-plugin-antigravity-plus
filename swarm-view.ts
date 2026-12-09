@@ -21,11 +21,11 @@ export interface SwarmBoardTicket {
 }
 
 const BROADCAST_MENTION_RE = /(?<![\p{L}\p{N}_@-])@(?:all|everyone|team|swarm)(?![\p{L}\p{N}_-])/iu;
-const LEADING_MENTIONS_RE = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]*[,:]?\s+)*/;
-const LEADING_SINGLE_MENTION_RE = /^@([A-Za-z0-9][A-Za-z0-9._-]*)(?![A-Za-z0-9._-])/;
-const DONE_STATUS_RE = /^(?:\*\*|\*|`|_)*\[done\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
-const STALL_STATUS_RE = /^(?:\*\*|\*|`|_)*\[stall\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
-const BLOCKED_STATUS_RE = /^(?:\*\*|\*|`|_)*\[blocked\](?:\*\*|\*|`|_)*(?=$|[\s:.,;!?)-])/i;
+const LEADING_MENTIONS_RE = /^(?:@[\p{L}\p{N}][\p{L}\p{N}._-]*[,:]?\s+)*/u;
+const LEADING_SINGLE_MENTION_RE = /^@([\p{L}\p{N}][\p{L}\p{N}._-]*)(?![\p{L}\p{N}._-])/u;
+const DONE_STATUS_RE = /^[*`_]*\[done\][*`_]*(?=$|[\s:.,;!?)-])/i;
+const STALL_STATUS_RE = /^[*`_]*\[stall\][*`_]*(?=$|[\s:.,;!?)-])/i;
+const BLOCKED_STATUS_RE = /^[*`_]*\[blocked\][*`_]*(?=$|[\s:.,;!?)-])/i;
 const SHORT_ACK_RE =
   /^(?:thanks|thank you|ty|got it|noted|ack|acknowledged|lgtm|looks good|sounds good|great|awesome|perfect|cool|ok|okay|all set|nothing further|clean|nice)(?=$|[\s,!.:;-])/i;
 const RECENT_LIVE_POST_WINDOW_MS = 30_000;
@@ -74,6 +74,17 @@ export function isDoneStatusMessage(message: SwarmMessage): boolean {
 
 export function isStallStatusMessage(message: SwarmMessage): boolean {
   return STALL_STATUS_RE.test(stripLeadingMentions(message.text));
+}
+
+export function isBlockedStatusMessage(message: SwarmMessage): boolean {
+  return BLOCKED_STATUS_RE.test(stripLeadingMentions(message.text));
+}
+
+/** Strips a leading `[done]` status prefix (with optional markdown emphasis) once a done badge is shown. */
+export function stripLeadingDoneTag(text: string): string {
+  const trimmed = text.trimStart();
+  const stripped = trimmed.replace(/^[*`_]*\[done\][*`_]*[:,]?\s*/i, "");
+  return stripped.length > 0 ? stripped : text;
 }
 
 export function classifyMessageTag(message: SwarmMessage): SwarmMessageTagKind | null {
@@ -371,6 +382,8 @@ export function shortModelName(model: string | null): string | null {
   } else if (/^claude-/i.test(base)) {
     shortBase = base.slice("claude-".length);
   }
+  shortBase = shortBase.trim();
+  if (!shortBase) return null;
   return effort ? `${shortBase} · ${effort}` : shortBase;
 }
 
@@ -395,8 +408,21 @@ export function computePlanThreadProgress(
   tickets: readonly SwarmBoardTicket[],
   membersByName: ReadonlyMap<string, SwarmMember>,
 ): { done: number; total: number } {
-  const total = group.tasks.length;
+  const uniqueTasks: string[] = [];
+  const seenTasks = new Set<string>();
+  for (const agentName of group.tasks) {
+    const lower = agentName.toLowerCase();
+    if (seenTasks.has(lower)) continue;
+    seenTasks.add(lower);
+    uniqueTasks.push(agentName);
+  }
+  const total = uniqueTasks.length;
   if (total === 0) return { done: 0, total: 0 };
+
+  const membersByLower = new Map<string, SwarmMember>();
+  for (const [name, member] of membersByName) {
+    membersByLower.set(name.toLowerCase(), member);
+  }
 
   const latestTicketByAgent = new Map<string, SwarmBoardTicket>();
   for (const ticket of tickets) {
@@ -406,13 +432,14 @@ export function computePlanThreadProgress(
   }
 
   let done = 0;
-  for (const agentName of group.tasks) {
-    const ticket = latestTicketByAgent.get(agentName.toLowerCase());
+  for (const agentName of uniqueTasks) {
+    const lower = agentName.toLowerCase();
+    const ticket = latestTicketByAgent.get(lower);
     if (ticket && classifyBoardTicketStatus(ticket, membersByName) === "done") {
       done += 1;
       continue;
     }
-    const member = membersByName.get(agentName);
+    const member = membersByLower.get(lower);
     if (member && resolveSwarmMemberState(member) === "stopped") {
       done += 1;
     }
@@ -471,7 +498,11 @@ export function extractMessageSummaryLine(
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "";
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3).trimEnd()}...` : cleaned;
+  if (cleaned.length <= maxLen) return cleaned;
+  // Slice by Unicode code points so truncation never splits a UTF-16 surrogate pair.
+  const points = Array.from(cleaned);
+  if (points.length <= maxLen) return cleaned;
+  return `${points.slice(0, Math.max(1, maxLen - 3)).join("").trimEnd()}...`;
 }
 
 /** Returns the latest `[done]` summary headline for a worker, if they have posted one. */
@@ -522,7 +553,7 @@ export function extractMessageRecipients(
   knownByLower.set("coordinator", knownByLower.get("coordinator") ?? "coordinator");
 
   if (leadingBlock) {
-    for (const m of leadingBlock.matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*)/g)) {
+    for (const m of leadingBlock.matchAll(/@([\p{L}\p{N}][\p{L}\p{N}._-]*)/gu)) {
       const handle = m[1];
       if (!handle) continue;
       const lower = handle.toLowerCase();
@@ -550,8 +581,9 @@ export function formatDurationCompact(startMs: number | null, endMs: number | nu
   if (startMs === null || endMs === null || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
     return null;
   }
+  if (endMs < startMs) return null;
   const diffSec = Math.round((endMs - startMs) / 1000);
-  if (diffSec < 0 || diffSec > 7 * 86_400) return null;
+  if (diffSec > 7 * 86_400) return null;
   if (diffSec < 60) return `${diffSec}s`;
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
