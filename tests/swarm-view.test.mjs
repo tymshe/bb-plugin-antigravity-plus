@@ -4,13 +4,17 @@ import {
   buildBoardTickets,
   classifyBoardTicketStatus,
   classifyMessageTag,
+  computePlanThreadProgress,
   computeSwarmProgress,
   extractMessageDateKey,
   formatBoardTime,
   formatDateDividerLabel,
   formatMemberStatusLabel,
+  formatStepCount,
   isSwarmLive,
   resolveSwarmMemberState,
+  shortModelName,
+  stripLeadingTargetMention,
   swarmSnapshotSignature,
 } from "../swarm-view.ts";
 
@@ -240,4 +244,47 @@ test("date divider and short time helpers format Today, Yesterday, and older dat
   assert.equal(formatDateDividerLabel("2026-12-01", now), "2026-12-01");
   assert.equal(formatBoardTime("2026-12-09 10:15:22", now), "10:15:22");
   assert.equal(formatBoardTime("2026-12-08 10:15:22", now), "12-08 10:15:22");
+});
+
+test("shortModelName, formatStepCount, stripLeadingTargetMention, and computePlanThreadProgress support compact UI layout", () => {
+  assert.equal(shortModelName("gemini-4-neon-xhigh"), "neon · xhigh");
+  assert.equal(shortModelName("gemini-4-hydrogen-xhigh"), "hydrogen · xhigh");
+  assert.equal(shortModelName("gemini-pro-orchestrator-neon"), "orch-neon");
+  assert.equal(shortModelName("claude-sonnet-5-5-medium"), "sonnet-5-5 · medium");
+  assert.equal(shortModelName("claude-opus-5-5"), "opus-5-5");
+  assert.equal(shortModelName(null), null);
+
+  assert.equal(formatStepCount(5279), "5,279");
+  assert.equal(formatStepCount(76), "76");
+  assert.equal(formatStepCount(0), null);
+  assert.equal(formatStepCount(null), null);
+
+  assert.equal(
+    stripLeadingTargetMention("@ui-ux-auditor You are W1 in a read-only audit.", "ui-ux-auditor"),
+    "You are W1 in a read-only audit.",
+  );
+  assert.equal(
+    stripLeadingTargetMention("@ui-ux-auditor: Check Zone 2 walls", "ui-ux-auditor"),
+    "Check Zone 2 walls",
+  );
+  assert.equal(
+    stripLeadingTargetMention("Check @ui-ux-auditor output", "ui-ux-auditor"),
+    "Check @ui-ux-auditor output",
+  );
+
+  const members = [
+    member({ name: "ui-ux-auditor", turnEnded: false }),
+    member({ name: "curriculum-auditor", turnEnded: true }),
+  ];
+  const membersByName = new Map(members.map((m) => [m.name, m]));
+  const tickets = buildBoardTickets(
+    [
+      msg(1, "coordinator", "@ui-ux-auditor Audit UI", { kind: "brief" }),
+      msg(2, "coordinator", "@curriculum-auditor Audit curriculum", { kind: "brief" }),
+      msg(3, "curriculum-auditor", "@coordinator [done] Audited curriculum"),
+    ],
+    members,
+  );
+  const group = { id: "g1", title: "UI & Curriculum", goal: null, tasks: ["ui-ux-auditor", "curriculum-auditor"] };
+  assert.deepEqual(computePlanThreadProgress(group, tickets, membersByName), { done: 1, total: 2 });
 });

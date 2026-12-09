@@ -3,6 +3,7 @@ import {
   type SwarmBoardSnapshot,
   type SwarmMember,
   type SwarmMessage,
+  type SwarmPlan,
 } from "./swarm-contract.ts";
 
 export type SwarmMemberState = "working" | "thinking" | "waiting" | "error" | "stopped";
@@ -346,4 +347,74 @@ export function formatBoardTime(time: string | null, now = new Date()): string |
   }
   const shortMatch = /(\d{2}:\d{2}:\d{2})/.exec(time);
   return shortMatch ? shortMatch[1]! : time;
+}
+
+const MODEL_EFFORT_SUFFIX_RE = /-(xhigh|high|medium|low|max)$/i;
+
+/** Shortens verbose model IDs while preserving the reasoning effort suffix for narrow worker cards. */
+export function shortModelName(model: string | null): string | null {
+  if (!model) return null;
+  const trimmed = model.trim();
+  if (!trimmed) return null;
+  const effortMatch = MODEL_EFFORT_SUFFIX_RE.exec(trimmed);
+  const effort = effortMatch?.[1]?.toLowerCase() ?? null;
+  const base = effort ? trimmed.slice(0, -effort.length - 1) : trimmed;
+
+  let shortBase = base;
+  if (/^gemini-pro-orchestrator-/i.test(base)) {
+    shortBase = `orch-${base.slice("gemini-pro-orchestrator-".length)}`;
+  } else if (/^gemini-pro-orchestrator$/i.test(base)) {
+    shortBase = "orch";
+  } else if (/^gemini-\d+(?:\.\d+)?-/i.test(base)) {
+    shortBase = base.replace(/^gemini-\d+(?:\.\d+)?-/i, "");
+  } else if (/^claude-/i.test(base)) {
+    shortBase = base.slice("claude-".length);
+  }
+  return effort ? `${shortBase} · ${effort}` : shortBase;
+}
+
+/** Formats step counts with comma grouping so large coordinator counts stay scannable. */
+export function formatStepCount(steps: number | null): string | null {
+  if (typeof steps !== "number" || !Number.isFinite(steps) || steps <= 0) return null;
+  return Math.floor(steps).toLocaleString("en-US");
+}
+
+/** Strips a redundant leading `@target` handle from brief text when the card header already shows `-> @target`. */
+export function stripLeadingTargetMention(text: string, targetAgent: string | null): string {
+  if (!targetAgent) return text;
+  const escaped = targetAgent.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
+  const leadingRe = new RegExp(String.raw`^\s*@${escaped}(?![\p{L}\p{N}_-])[:,]?\s+`, "iu");
+  const stripped = text.replace(leadingRe, "");
+  return stripped.length > 0 ? stripped : text;
+}
+
+/** Computes live done/total counts for one `plan.json` workstream group against current tickets and member states. */
+export function computePlanThreadProgress(
+  group: SwarmPlan["threads"][number],
+  tickets: readonly SwarmBoardTicket[],
+  membersByName: ReadonlyMap<string, SwarmMember>,
+): { done: number; total: number } {
+  const total = group.tasks.length;
+  if (total === 0) return { done: 0, total: 0 };
+
+  const latestTicketByAgent = new Map<string, SwarmBoardTicket>();
+  for (const ticket of tickets) {
+    if (ticket.targetAgent) {
+      latestTicketByAgent.set(ticket.targetAgent.toLowerCase(), ticket);
+    }
+  }
+
+  let done = 0;
+  for (const agentName of group.tasks) {
+    const ticket = latestTicketByAgent.get(agentName.toLowerCase());
+    if (ticket && classifyBoardTicketStatus(ticket, membersByName) === "done") {
+      done += 1;
+      continue;
+    }
+    const member = membersByName.get(agentName);
+    if (member && resolveSwarmMemberState(member) === "stopped") {
+      done += 1;
+    }
+  }
+  return { done, total };
 }
