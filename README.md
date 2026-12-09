@@ -59,8 +59,8 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Unified Swarm tree with models, reasoning levels, inline wave timing, single-header Tasks cards, and composer pill in BB"></a>
-      <br><sub><strong>Live <code>/swarm</code> tree, wave timing, and pill</strong></sub>
+      <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Unified Swarm tree with models, reasoning levels, inline wave timing, and single-header Tasks cards in BB"></a>
+      <br><sub><strong>Live <code>/swarm</code> tree, wave timing, and tasks</strong></sub>
     </td>
     <td align="center" width="50%">
       <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings and built-in coexistence toggle in BB"></a>

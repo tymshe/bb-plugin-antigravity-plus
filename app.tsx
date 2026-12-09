@@ -97,10 +97,13 @@ const SWARM_MD_WRAPPER_CLASS = [
   "[&_[data-markdown-preview]_a]:break-all",
 ].join(" ");
 const SWARM_TAB_TARGET = {
-  tab: { id: "swarm", context: { kind: "thread" as const }, availability: "fixed" as const },
+  tab: { id: "swarm", context: { kind: "thread" as const }, availability: "action" as const },
+  params: null,
+  title: "Swarm",
 };
 
 const autoOpenedSwarms = new Set<string>();
+const knownAbsentSwarmThreads = new Set<string>();
 const manuallyOpenedSwarmThreads = new Set<string>();
 const pendingSwarmOpenThreads = new Set<string>();
 const knownOtherProviderThreads = new Set<string>();
@@ -250,10 +253,17 @@ function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
     if (!hasData) return;
 
     const prev = prevStateRef.current;
-    const transitionedToLive = prev !== null && prev.threadId === threadId && !prev.exists && exists;
+    const transitionedToLive =
+      (prev !== null && prev.threadId === threadId && !prev.exists && exists) ||
+      (exists && knownAbsentSwarmThreads.has(threadId));
     prevStateRef.current = { threadId, exists };
+    if (!exists) {
+      addBoundedSetEntry(knownAbsentSwarmThreads, threadId);
+      return;
+    }
+    knownAbsentSwarmThreads.delete(threadId);
 
-    if (!exists || !autoOpenEnabled) return;
+    if (!autoOpenEnabled) return;
     const key = `${threadId}:${swarmId ?? "default"}`;
     if (autoOpenedSwarms.has(key)) return;
 
@@ -2314,10 +2324,17 @@ function useSwarmContextSegmentVisible({ threadId }: ExperimentalThreadContextSe
     method: "getSwarmBoard",
     input: { threadId },
   });
-  return Boolean(query.data?.exists);
+  const exists = Boolean(query.data?.exists);
+  useEffect(() => {
+    if (query.data !== undefined && !exists) {
+      addBoundedSetEntry(knownAbsentSwarmThreads, threadId);
+    }
+  }, [exists, query.data, threadId]);
+  return exists;
 }
 
 function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps) {
+  const { values } = useSettings();
   const panel = experimental_useAppPanel();
   const query = experimental_useRpcQuery({
     contract: swarmRpcContract,
@@ -2326,6 +2343,29 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
   });
 
   const data = query.data;
+  const exists = Boolean(data?.exists);
+  const swarmId = data?.swarmId ?? data?.providerThreadId ?? null;
+  const createdAt = data?.createdAt ?? null;
+  const autoOpenEnabled = values?.autoOpenSwarmBoard !== false;
+
+  // Auto-open the closable Swarm tab once when a new swarm starts on this thread.
+  useEffect(() => {
+    if (!exists || !autoOpenEnabled) return;
+    const key = `${threadId}:${swarmId ?? "default"}`;
+    if (autoOpenedSwarms.has(key)) return;
+    const transitionedToLive = knownAbsentSwarmThreads.has(threadId);
+    if (!transitionedToLive && !isRecentSwarm(createdAt)) return;
+    knownAbsentSwarmThreads.delete(threadId);
+    try {
+      const opened = panel.openTab(SWARM_TAB_TARGET);
+      if (opened) {
+        addBoundedSetEntry(autoOpenedSwarms, key);
+      }
+    } catch {
+      // Ignore surfaces without a side panel.
+    }
+  }, [autoOpenEnabled, createdAt, exists, panel, swarmId, threadId]);
+
   const summaryText = useMemo(() => {
     if (!data?.exists) return null;
     const tickets = buildBoardTickets(data.messages, data.members);
@@ -2729,7 +2769,8 @@ export default definePluginApp((app) => {
     tooltip: "Antigravity Swarm Board",
     layout: "flush",
     context: { kind: "thread" },
-    availability: "fixed",
+    availability: "action",
+    params: null,
     useVisible: useSwarmTabVisible,
     component: SwarmBoardTab,
   });
