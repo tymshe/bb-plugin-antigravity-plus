@@ -306,6 +306,8 @@ export function createBackgroundTaskTracker(options: {
     ...(task.outputFile ? { outputFile: task.outputFile } : {}),
   });
   const recordKey = (record: PersistedBackgroundTask) => JSON.stringify([record.threadId, taskKey(record)]);
+  // Bounded so persistently unreadable or oversized state files cannot leak unbounded memory;
+  // evicts the oldest queued write if more than MAX_PENDING_TASK_WRITES events accumulate before recovery.
   const pendingWrites = new BoundedMap<string, { record: PersistedBackgroundTask; remove: boolean }>(MAX_PENDING_TASK_WRITES);
   function persistTasks(thread: string, tasks: BackgroundTask[], remove: boolean) {
     if (!persistPath) return;

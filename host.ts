@@ -434,13 +434,21 @@ export function closeOpenAssistantStream<Delta extends { kind?: string; channel?
 
 let openingIdentityThread: string | undefined;
 
-const POLICY_COMMIT_METHODS = new Set(["thread/start", "thread/resume", "thread/fork", "turn/start"]);
+const POLICY_COMMIT_METHODS = new Set([
+  "thread/start",
+  "thread/resume",
+  "thread/fork",
+  "turn/start",
+  "thread/stop",
+  "thread/discard",
+]);
+const MAX_PENDING_POLICY_COMMITS = 512;
 interface PendingPolicyCommit {
   readonly id: string | number;
   previousSnapshot: ReturnType<typeof snapshotThreadPolicy>;
 }
 const pendingPolicyCommitsByThread = new Map<string, PendingPolicyCommit[]>();
-const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(512);
+const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
 
 function recordPendingPolicyCommit(
   requestId: string | number,
@@ -449,6 +457,10 @@ function recordPendingPolicyCommit(
 ): void {
   const existingThread = pendingPolicyThreadByRequestId.get(requestId);
   if (existingThread !== undefined) settlePendingPolicyCommit(requestId, false);
+  if (pendingPolicyThreadByRequestId.size >= MAX_PENDING_POLICY_COMMITS) {
+    const oldestId = pendingPolicyThreadByRequestId.keys().next().value;
+    if (oldestId !== undefined) settlePendingPolicyCommit(oldestId, false);
+  }
   let queue = pendingPolicyCommitsByThread.get(threadId);
   if (!queue) {
     queue = [];
@@ -488,6 +500,14 @@ function processBridgeOutputLine(line: string): string[] {
   let message;
   try { message = JSON.parse(line); } catch { return [line]; }
 
+  const justOpened = openingIdentityThread;
+  openingIdentityThread = message?.method === "thread/identity" && typeof message.params?.threadId === "string"
+    ? message.params.threadId
+    : undefined;
+  if (interceptApprovalMessage(message)) return [];
+  // Run profileBindings before settling policy commits and sessionInstructions so a reply
+  // rewritten into STATE_ERROR or MISMATCH rolls back policy and preserves releasedThreads.
+  const profileChanged = getProfileBindings().processStdoutMessage(message);
   if (
     message &&
     !message.method &&
@@ -496,15 +516,6 @@ function processBridgeOutputLine(line: string): string[] {
   ) {
     settlePendingPolicyCommit(message.id, Boolean(message.error));
   }
-
-  const justOpened = openingIdentityThread;
-  openingIdentityThread = message?.method === "thread/identity" && typeof message.params?.threadId === "string"
-    ? message.params.threadId
-    : undefined;
-  if (interceptApprovalMessage(message)) return [];
-  // Run profileBindings before sessionInstructions so a reply rewritten into STATE_ERROR
-  // or MISMATCH does not commit liveThreads and drop releasedThreads before BB retries.
-  const profileChanged = getProfileBindings().processStdoutMessage(message);
   getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
   const modesChanged = presentModeControlMessage(message);
@@ -560,12 +571,14 @@ const hostThreadCollections = [
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
-  clearPendingPolicyCommitsForThread(threadId);
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
   onThreadDiscard: clearHostThread,
-  onSessionEnded: clearHostThread,
+  onSessionEnded(threadId: string) {
+    clearHostThread(threadId);
+    clearPendingPolicyCommitsForThread(threadId);
+  },
   dispose() {
     for (const collection of hostThreadCollections) collection.clear();
     pendingPolicyCommitsByThread.clear();
@@ -807,11 +820,11 @@ export const experimental_providerBridge = {
         write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
       }
       warnIfNativeAutoUnavailable(enriched);
-      experimental_acpProviderBridge.handleLine(outboundLine);
       if (threadId !== undefined) {
         if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
         if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
       }
+      experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
       if (hasRequestId) settlePendingPolicyCommit(id, false);
       if (policySnapshot) restoreThreadPolicy(policySnapshot);

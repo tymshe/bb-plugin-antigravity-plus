@@ -184,7 +184,27 @@ test('Full access enforces subagentsDisabled while auto-approving sandbox escape
     await waitFor(m => messages.indexOf(m) >= beforeEscape && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
     assert.equal(messages.slice(beforeEscape).some(m => m.method === 'interaction/request'), false);
 
-    // 3. A competing turn/start rejected by the SDK mid-turn must roll back its policy commit so the active turn keeps its approval rules.
+    // 3. A schema-invalid thread/stop rejected by the SDK (-32602) must roll back and preserve Full-access subagentsDisabled enforcement.
+    const invalidStop = await call('thread/stop', { threadId: 'thread' });
+    assert.ok(invalidStop.error, `schema-invalid thread/stop must fail: ${JSON.stringify(invalidStop)}`);
+    const beforePostInvalidStop = messages.length;
+    const postInvalidStopTurn = await call('turn/start', {
+      threadId: 'thread',
+      providerThreadId: started.result.providerThreadId,
+      clientRequestId: 'creq_23456789gg',
+      input: [{ type: 'text', text: 'subagent-test' }],
+      options: {
+        ...fullDisabledOptions,
+        providerOptions: { acpLaunchSpec: params.options.providerOptions.acpLaunchSpec },
+      },
+    });
+    assert.ok(postInvalidStopTurn.result, JSON.stringify(postInvalidStopTurn));
+    const postInvalidStopResult = await waitFor(m => messages.indexOf(m) >= beforePostInvalidStop &&
+      m.params?.deltas?.some(d => d.kind === 'item.textDelta'));
+    assert.match(JSON.stringify(postInvalidStopResult), /\\"optionId\\":\\"no\\"/, 'rejected thread/stop must not wipe subagentsDisabled policy');
+    await waitFor(m => messages.indexOf(m) >= beforePostInvalidStop && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+    // 4. A competing turn/start rejected by the SDK mid-turn must roll back its policy commit so the active turn keeps its approval rules.
     const askOptions = {
       ...params.options,
       permissionMode: 'accept-edits',

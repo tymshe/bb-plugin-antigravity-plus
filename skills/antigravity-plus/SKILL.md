@@ -28,7 +28,7 @@ bb thread spawn --project "$BB_PROJECT_ID" --provider antigravity-plus --model g
 - **Plan.** Use `/plan` in the composer or pass `--plan` to `bb thread spawn`. Native Plan takes precedence over Auto and guides the agent to research and outline before editing. Plan does not enforce read-only access.
 - **Accept edits (`--permission-mode accept-edits`).** Workspace edits run natively. Other requests use `acceptEditsApproval`.
 - **Auto (`--permission-mode auto`).** Antigravity reviews its own tool calls. You receive escalation prompts in BB. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review.
-- **Full access (`--permission-mode full`).** BB auto-approves ACP requests, including out-of-sandbox commands.
+- **Full access (`--permission-mode full`).** BB auto-approves ACP requests, including out-of-sandbox commands. When `subagentsDisabled` is on, native subagent tools are still denied while non-subagent tools remain auto-approved.
 - **Questions.** BB shows `ask_question` as a card with choices and free text.
 - **BB's own tools and MCP cards.** In every mode, the plugin approves calls to tools on BB's unambiguous `bb-bridge` MCP server (such as `check_ui` and enabled plugins' dynamic tools) without a prompt across both eager `mcp_bb-bridge_*` names and `agy 1.5.26+` lazy `call_mcp_tool` calls, as BB does for Claude Code. Lazy `call_mcp_tool` calls also render as native BB tool cards instead of shell command cards. `agy` ignores `permissions.allow` rules and hooks for MCP servers that BB passes over ACP.
 
@@ -49,7 +49,7 @@ Start a multi-agent swarm with `/swarm`. Antigravity supports pinning different 
 - Plugin settings (`Settings -> Installed plugins -> Antigravity Provider +`):
   - `autoOpenSwarmBoard` (default `true`): open the **Swarm** side-panel tab once when `/swarm` starts on a thread.
   - `commandDescriptionsEnabled` (default `true`): show Antigravity's `toolSummary` as each command card's title with the raw command underneath.
-  - `subagentsDisabled` (default `false`): disable native CLI subagent tools so agents delegate via BB child threads (`bb thread spawn --parent-self`). Does not affect `/swarm`.
+  - `subagentsDisabled` (default `false`): disable native CLI subagent tools in every permission mode (including Full access) so agents delegate via BB child threads (`bb thread spawn --parent-self`). Does not affect `/swarm`. Queued `turn/steer` inputs cannot change approval or subagent settings mid-turn.
   - `acceptEditsApproval` (default `"ask"`): Accept edits approval policy (`ask`, `auto-in-sandbox`, or `auto-all`).
   - `sandbox` (default `false`): pass `--sandbox` for new threads instead of inheriting CLI settings.
   - **Built-in Antigravity coexistence** (section below the 5 settings): shows live enabled status and open non-archived thread count for BB's built-in `acp-antigravity` provider with a one-click Disable / Re-enable toggle (synchronized with BB's **Settings -> Providers**; never disabled automatically on install).

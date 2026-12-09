@@ -172,7 +172,7 @@ Pick **Antigravity Provider +** (`antigravity-plus`) in BB's provider selector, 
 | Permissions | **Accept edits** | Workspace edits run natively. Other ACP prompts follow your `acceptEditsApproval` setting (`Ask for each request` by default). |
 | Permissions | **Auto** | Antigravity reviews its own tool calls and asks you to approve escalations in BB. Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review. |
 | Permissions | **BB's own tools** | In every mode, calls to tools on BB's unambiguous `bb-bridge` MCP server (such as `check_ui` and enabled plugins' dynamic tools) run without a prompt, as in Claude Code threads. Other MCP tools still follow your permission mode (prompting in Accept edits and Auto, auto-approving in Full access). |
-| Permissions | **Full access** | BB's shared ACP bridge auto-approves every ACP permission request, including requests to run outside the CLI sandbox. |
+| Permissions | **Full access** | Auto-approves ACP permission requests, including requests to run outside the CLI sandbox. When `subagentsDisabled` is on, native subagent tools are still denied while non-subagent tools stay auto-approved. |
 
 Plan is behavioral guidance. It does not enforce read-only access. The plugin hides the CLI's raw mode picker.
 
@@ -182,7 +182,7 @@ Configure plugin settings under **Settings -> Installed plugins -> Antigravity P
 | :--- | :--- | :--- |
 | `autoOpenSwarmBoard` | `true` | Opens the **Swarm** tab in the thread side panel once when `/swarm` starts on a thread. |
 | `commandDescriptionsEnabled` | `true` | Shows Antigravity's `toolSummary` as the command card title with the raw shell command underneath. |
-| `subagentsDisabled` | `false` | Disables Antigravity's built-in subagent tools so agents delegate via visible BB child threads instead. Does not affect `/swarm`. |
+| `subagentsDisabled` | `false` | Disables Antigravity's built-in subagent tools in every permission mode (including Full access) so agents delegate via visible BB child threads instead. Does not affect `/swarm`. |
 | `acceptEditsApproval` | `"ask"` | Controls Accept edits approval prompts on new turns: `ask` (ask for each request), `auto-in-sandbox` (auto-approve in sandbox, still ask on sandbox escape), or `auto-all` (auto-approve all requests). |
 | `sandbox` | `false` | Passes `--sandbox` on new threads instead of inheriting your CLI default. |
 

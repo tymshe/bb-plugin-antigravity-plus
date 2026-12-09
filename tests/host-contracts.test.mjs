@@ -545,7 +545,7 @@ test('thread/resume reply rewritten to STATE_ERROR by profileBindings preserves 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_providerBridge as bridge, interceptApproval } from './host.ts';
 import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
 
 const cwd = process.argv[1];
@@ -602,7 +602,16 @@ writeFileSync(authStateFile, JSON.stringify({ state: 'v2-refreshed-longer-stamp'
 // 3. First thread/resume stages requireRestore: true, then profile-bindings.json fails before the reply arrives.
 bridge.handleLine(JSON.stringify({
   jsonrpc: '2.0', id: 3, method: 'thread/resume',
-  params: { threadId: 'thr-order', providerThreadId: 'sess-order', cwd, instructionMode: 'append', options: baseOptions },
+  params: {
+    threadId: 'thr-order',
+    providerThreadId: 'sess-order',
+    cwd,
+    instructionMode: 'append',
+    options: {
+      ...baseOptions,
+      providerOptions: { ...baseOptions.providerOptions, autoApprove: true, subagentsDisabled: true },
+    },
+  },
 }));
 assert.equal(JSON.parse(readFileSync(pendingFile, 'utf8')).requireRestore, true, 'first resume must stage requireRestore');
 
@@ -610,6 +619,20 @@ writeFileSync(bindingsFile, '{corrupt-json');
 process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 3, result: { providerThreadId: 'sess-order' } }) + '\\n');
 const failedReply = out.find(m => m.id === 3);
 assert.ok(failedReply?.error, 'corrupt profile-bindings.json must rewrite resume reply into STATE_ERROR');
+assert.equal(
+  interceptApproval(JSON.stringify({
+    jsonrpc: '2.0', id: 301, method: 'interaction/request',
+    params: {
+      threadId: 'thr-order',
+      payload: {
+        kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+        subject: { kind: 'command', itemId: 'cmd-order', command: 'ls', actions: [], cwd, sessionGrant: null },
+      },
+    },
+  })),
+  false,
+  'reply rewritten into STATE_ERROR by profileBindings must roll back committed ThreadPolicy',
+);
 
 // 4. Repair profile-bindings.json and retry thread/resume: releasedThreads must still trigger requireRestore: true.
 writeFileSync(bindingsFile, savedBindings);
