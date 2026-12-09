@@ -38,17 +38,23 @@ import {
   computePlanThreadProgress,
   computeSwarmProgress,
   extractMessageDateKey,
+  extractMessageRecipients,
+  extractMessageSummaryLine,
   formatBoardTime,
   formatDateDividerLabel,
+  formatDurationCompact,
   formatMemberStatusLabel,
   formatStepCount,
+  getLatestDoneSummaryForAgent,
+  isDoneStatusMessage,
   isSwarmLive,
+  resolveSwarmMemberDisplayState,
   resolveSwarmMemberState,
   shortModelName,
   stripLeadingTargetMention,
   swarmSnapshotSignature,
   type SwarmBoardTicket,
-  type SwarmMemberState,
+  type SwarmMemberDisplayState,
   type SwarmMessageTagKind,
   type SwarmTicketStatus,
 } from "./swarm-view.ts";
@@ -64,13 +70,14 @@ const errorRowStatusController = createThreadErrorRowStatusController(ANTIGRAVIT
 const LIVE_POLL_MS = 1500;
 const IDLE_POLL_MS = 4000;
 const BOARD_RPC_TIMEOUT_MS = 15_000;
-const BRIEF_COLLAPSED_MAX_PX = 94;
+const BRIEF_COLLAPSED_MAX_PX = 72;
+const REPLY_COLLAPSED_MAX_PX = 68;
 const MAX_SCREENSHOT_CACHE_ENTRIES = 48;
 const MAX_CONCURRENT_SCREENSHOT_LOADS = 4;
 const MAX_TRACKED_THREAD_SET = 256;
 const RECENT_SWARM_AUTO_OPEN_WINDOW_MS = 2 * 60 * 1000;
 const SWARM_MD_WRAPPER_CLASS = [
-  "max-w-none break-words text-[12px] leading-[1.45]",
+  "min-w-0 max-w-none break-words text-[12px] leading-[1.45]",
   "[&_[data-markdown-preview]]:text-[12px]! [&_[data-markdown-preview]]:leading-[1.45]!",
   "[&_[data-markdown-preview]>:first-child]:mt-0! [&_[data-markdown-preview]>:last-child]:mb-0!",
   "[&_[data-markdown-preview]_p]:my-1! [&_[data-markdown-preview]_p]:text-[12px]! [&_[data-markdown-preview]_p]:leading-[1.45]!",
@@ -81,7 +88,8 @@ const SWARM_MD_WRAPPER_CLASS = [
   "[&_[data-markdown-preview]_h2]:my-1! [&_[data-markdown-preview]_h2]:text-[12.5px]!",
   "[&_[data-markdown-preview]_h3]:my-1! [&_[data-markdown-preview]_h3]:text-[12px]!",
   "[&_[data-markdown-preview]_code]:text-[11px]! [&_[data-markdown-preview]_code]:leading-[1.35]!",
-  "[&_[data-markdown-preview]_pre]:my-1.5! [&_[data-markdown-preview]_pre]:text-[11px]!",
+  "[&_[data-markdown-preview]_pre]:my-1.5! [&_[data-markdown-preview]_pre]:max-w-full! [&_[data-markdown-preview]_pre]:overflow-x-auto! [&_[data-markdown-preview]_pre]:text-[11px]!",
+  "[&_[data-markdown-preview]_table]:block! [&_[data-markdown-preview]_table]:max-w-full! [&_[data-markdown-preview]_table]:overflow-x-auto!",
   "[&_[data-markdown-preview]_a]:break-all",
 ].join(" ");
 const SWARM_TAB_TARGET = {
@@ -262,12 +270,14 @@ function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
   return exists || manuallyOpened;
 }
 
-function memberStateDotClass(state: SwarmMemberState): string {
+function memberStateDotClass(state: SwarmMemberDisplayState): string {
   switch (state) {
     case "working":
       return "bg-emerald-500 animate-pulse";
     case "thinking":
       return "bg-amber-400 animate-pulse";
+    case "done":
+      return "bg-emerald-500";
     case "waiting":
       return "bg-amber-500/85";
     case "error":
@@ -305,21 +315,21 @@ function BoardMessageMeta({
   msg,
   selectedAgent,
   onSelectAgent,
-  targetAgent = null,
+  recipients = [],
   rightExtra = null,
 }: {
   msg: SwarmMessage;
   selectedAgent: string | null;
   onSelectAgent: (agent: string | null) => void;
-  targetAgent?: string | null;
+  recipients?: readonly string[];
   rightExtra?: React.ReactNode;
 }) {
   const tag = classifyMessageTag(msg);
   const shortTime = formatBoardTime(msg.time);
 
   return (
-    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div className="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <span className="font-mono text-[10px] text-muted-foreground">#{msg.seq}</span>
         <button
           type="button"
@@ -331,19 +341,28 @@ function BoardMessageMeta({
         >
           @{msg.agent}
         </button>
-        {targetAgent && (
-          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-            <span aria-hidden="true">-&gt;</span>
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                onSelectAgent(selectedAgent === targetAgent ? null : targetAgent);
-              }}
-              className="font-medium text-foreground hover:underline"
-            >
-              @{targetAgent}
-            </button>
+        {recipients.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+            <span aria-hidden="true">→</span>
+            {recipients.map((recipient, idx) => (
+              <span key={`${recipient}-${idx}`} className="inline-flex items-center">
+                {recipient === "all" ? (
+                  <span className="font-medium text-muted-foreground">@all</span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onSelectAgent(selectedAgent === recipient ? null : recipient);
+                    }}
+                    className="font-medium text-foreground/90 hover:underline"
+                  >
+                    @{recipient}
+                  </button>
+                )}
+                {idx < recipients.length - 1 ? <span className="mr-0.5">,</span> : null}
+              </span>
+            ))}
           </span>
         )}
         {tag && (
@@ -365,123 +384,298 @@ function BoardMessageMeta({
   );
 }
 
-function SwarmBoardTicketCard({
-  ticket,
-  status,
-  membersByName,
-  selectedAgent,
-  onSelectAgent,
+interface ExpandAllSignal {
+  epoch: number;
+  expanded: boolean;
+}
+
+function CollapsibleMessageBody({
+  content,
+  maxHeightPx,
+  toneClass = "text-foreground",
+  fadeFromClass = "from-card via-card/80",
+  expandLabel = "Read full ▾",
+  collapseLabel = "Collapse ▴",
+  expandAllSignal,
+  header,
 }: {
-  ticket: SwarmBoardTicket;
-  status: SwarmTicketStatus;
-  membersByName: ReadonlyMap<string, SwarmMember>;
-  selectedAgent: string | null;
-  onSelectAgent: (agent: string | null) => void;
+  content: string;
+  maxHeightPx: number;
+  toneClass?: string;
+  fadeFromClass?: string;
+  expandLabel?: string;
+  collapseLabel?: string;
+  expandAllSignal: ExpandAllSignal;
+  header: (toggleButton: React.ReactNode) => React.ReactNode;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(expandAllSignal.expanded);
   const [overflows, setOverflows] = useState(false);
-  const briefRef = useRef<HTMLDivElement | null>(null);
-  const taskText = ticket.task?.text ?? "";
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (expandAllSignal.epoch > 0) {
+      setExpanded(expandAllSignal.expanded);
+    }
+  }, [expandAllSignal.epoch, expandAllSignal.expanded]);
 
   useLayoutEffect(() => {
-    const el = briefRef.current;
-    if (!el || !ticket.task) return;
+    const el = bodyRef.current;
+    if (!el) return;
     const measure = () => {
-      setOverflows(el.scrollHeight > BRIEF_COLLAPSED_MAX_PX + 8);
+      setOverflows(el.scrollHeight > maxHeightPx + 8);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [taskText, ticket.task]);
+  }, [content, maxHeightPx]);
+
+  const isClamped = overflows && !expanded;
+  const toggleButton = overflows ? (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      onClick={() => setExpanded((value) => !value)}
+      className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+    >
+      {expanded ? collapseLabel : expandLabel}
+    </button>
+  ) : null;
+
+  return (
+    <>
+      {header(toggleButton)}
+      <div
+        ref={bodyRef}
+        onClick={overflows && !expanded ? () => setExpanded(true) : undefined}
+        style={isClamped ? { maxHeight: `${maxHeightPx}px` } : undefined}
+        className={`${SWARM_MD_WRAPPER_CLASS} ${toneClass} ${
+          isClamped ? "relative cursor-pointer overflow-hidden" : ""
+        }`}
+        title={isClamped ? "Click to read full message" : undefined}
+      >
+        <Markdown content={content} className="text-[12px]! leading-[1.45]!" />
+        {isClamped && (
+          <div
+            className={`pointer-events-none absolute inset-x-0 bottom-0 h-7 bg-gradient-to-t ${fadeFromClass} to-transparent`}
+            aria-hidden="true"
+          />
+        )}
+      </div>
+    </>
+  );
+}
+
+function SwarmBoardTicketCard({
+  ticket,
+  status,
+  membersByName,
+  knownNames,
+  selectedAgent,
+  onSelectAgent,
+  expandAllSignal,
+}: {
+  ticket: SwarmBoardTicket;
+  status: SwarmTicketStatus;
+  membersByName: ReadonlyMap<string, SwarmMember>;
+  knownNames: readonly string[];
+  selectedAgent: string | null;
+  onSelectAgent: (agent: string | null) => void;
+  expandAllSignal: ExpandAllSignal;
+}) {
+  const [briefShown, setBriefShown] = useState(false);
+
+  useEffect(() => {
+    if (expandAllSignal.epoch > 0) {
+      setBriefShown(expandAllSignal.expanded);
+    }
+  }, [expandAllSignal.epoch, expandAllSignal.expanded]);
 
   if (!ticket.task) {
     const standalone = ticket.replies[0];
     if (!standalone) return null;
+    const recipients = extractMessageRecipients(standalone.text, standalone.agent, knownNames);
     return (
-      <article className="rounded-md border border-border bg-card p-2.5 text-xs">
-        <BoardMessageMeta
-          msg={standalone}
-          selectedAgent={selectedAgent}
-          onSelectAgent={onSelectAgent}
+      <article className="min-w-0 overflow-x-hidden rounded-md border border-border bg-card p-2.5 text-xs">
+        <CollapsibleMessageBody
+          content={standalone.text}
+          maxHeightPx={REPLY_COLLAPSED_MAX_PX}
+          expandAllSignal={expandAllSignal}
+          header={(toggle) => (
+            <BoardMessageMeta
+              msg={standalone}
+              selectedAgent={selectedAgent}
+              onSelectAgent={onSelectAgent}
+              recipients={recipients}
+              rightExtra={toggle}
+            />
+          )}
         />
-        <div className={`${SWARM_MD_WRAPPER_CLASS} text-foreground`}>
-          <Markdown content={standalone.text} className="text-[12px]! leading-[1.45]!" />
-        </div>
       </article>
     );
   }
 
   const targetMember = ticket.targetAgent ? membersByName.get(ticket.targetAgent) : undefined;
   const targetState = targetMember ? resolveSwarmMemberState(targetMember) : null;
+  const hasReplies = ticket.replies.length > 0;
   const briefContent = stripLeadingTargetMention(ticket.task.text, ticket.targetAgent);
+  const briefSummary = extractMessageSummaryLine(ticket.task.text, {
+    stripTarget: ticket.targetAgent,
+    maxLen: 120,
+  });
+  const latestReply = hasReplies ? ticket.replies[ticket.replies.length - 1] : null;
+  const doneReply = ticket.replies.find((reply) => isDoneStatusMessage(reply)) ?? latestReply;
+  const durationLabel = formatDurationCompact(ticket.task.timeMs, doneReply?.timeMs ?? null);
   const formattedTargetSteps = formatStepCount(targetMember?.steps ?? null);
-  const isClamped = overflows && !expanded;
+
   const cardBorder =
     targetState === "error"
       ? "border-destructive/45 bg-destructive/[0.03]"
-      : status === "active" && (targetState === "working" || targetState === "thinking")
-        ? "border-emerald-500/35 bg-card"
-        : "border-border bg-card";
+      : status === "done"
+        ? "border-emerald-500/25 bg-card"
+        : status === "active" && (targetState === "working" || targetState === "thinking")
+          ? "border-emerald-500/40 bg-card"
+          : "border-border bg-card";
 
   return (
-    <article className={`rounded-md border p-2.5 text-xs ${cardBorder}`}>
-      <div className="rounded border border-border/70 bg-muted/25 px-2.5 py-2">
-        <BoardMessageMeta
-          msg={ticket.task}
-          selectedAgent={selectedAgent}
-          onSelectAgent={onSelectAgent}
-          targetAgent={ticket.targetAgent}
-          rightExtra={
-            overflows ? (
-              <button
-                type="button"
-                aria-expanded={expanded}
-                onClick={() => setExpanded((value) => !value)}
-                className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              >
-                {expanded ? "Collapse ▴" : "Expand ▾"}
-              </button>
-            ) : null
-          }
-        />
-        <div
-          ref={briefRef}
-          onClick={overflows ? () => setExpanded((value) => !value) : undefined}
-          style={isClamped ? { maxHeight: `${BRIEF_COLLAPSED_MAX_PX}px` } : undefined}
-          className={`${SWARM_MD_WRAPPER_CLASS} text-foreground/85 ${
-            isClamped ? "relative overflow-hidden" : ""
-          } ${overflows ? "cursor-pointer" : ""}`}
-          title={overflows ? (expanded ? "Click to collapse brief" : "Click to expand brief") : undefined}
-        >
-          <Markdown content={briefContent} className="text-[12px]! leading-[1.45]!" />
-          {isClamped && (
-            <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-card via-card/75 to-transparent"
-              aria-hidden="true"
-            />
+    <article className={`min-w-0 overflow-x-hidden rounded-md border p-2.5 text-xs ${cardBorder}`}>
+      {/* Ticket Status Bar */}
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {status === "done" ? (
+            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span>✓</span>
+              <span>Done</span>
+            </span>
+          ) : targetState === "error" ? (
+            <span className="inline-flex items-center gap-1 rounded border border-destructive/35 bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
+              <span>!</span>
+              <span>Error</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  targetState ? memberStateDotClass(targetState) : "bg-amber-500/85"
+                }`}
+              />
+              <span>{targetState === "working" || targetState === "thinking" ? "Working" : "Active"}</span>
+            </span>
+          )}
+          {ticket.targetAgent && (
+            <button
+              type="button"
+              onClick={() =>
+                onSelectAgent(selectedAgent === ticket.targetAgent ? null : ticket.targetAgent)
+              }
+              className="truncate font-semibold text-foreground hover:underline"
+            >
+              @{ticket.targetAgent}
+            </button>
+          )}
+          <span className="text-[10.5px] text-muted-foreground">
+            from @{ticket.task.agent}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2 text-[10px] text-muted-foreground">
+          {durationLabel && <span className="font-mono">{durationLabel}</span>}
+          {ticket.replies.length > 1 && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-normal">
+              {ticket.replies.length} replies
+            </span>
           )}
         </div>
       </div>
 
-      {ticket.replies.length > 0 && (
-        <div className="mt-2.5 space-y-2.5">
-          {ticket.replies.map((reply, idx) => (
-            <div
-              key={`${reply.seq}-${reply.agent}-${idx}`}
-              className={idx > 0 ? "border-t border-border/50 pt-2.5" : undefined}
+      {/* Brief section: 1-line compact strip once worker has replied; 3-line collapsible preview while active */}
+      {hasReplies ? (
+        <div className="rounded border border-border/65 bg-muted/25 px-2 py-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              aria-expanded={briefShown}
+              onClick={() => setBriefShown((value) => !value)}
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground"
             >
+              <span className="shrink-0 font-mono text-[10px]">#{ticket.task.seq}</span>
+              <span className="shrink-0 rounded border border-border bg-background/70 px-1 py-0.2 text-[9.5px] font-medium">
+                brief
+              </span>
+              <span className="truncate">{briefSummary || "Assigned task"}</span>
+            </button>
+            <button
+              type="button"
+              aria-expanded={briefShown}
+              onClick={() => setBriefShown((value) => !value)}
+              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              {briefShown ? "Hide brief ▴" : "Brief ▾"}
+            </button>
+          </div>
+          {briefShown && (
+            <div className={`mt-1.5 border-t border-border/50 pt-1.5 ${SWARM_MD_WRAPPER_CLASS} text-foreground/85`}>
+              <Markdown content={briefContent} className="text-[12px]! leading-[1.45]!" />
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="rounded border border-border/70 bg-muted/25 px-2.5 py-2">
+          <CollapsibleMessageBody
+            content={briefContent}
+            maxHeightPx={BRIEF_COLLAPSED_MAX_PX}
+            toneClass="text-foreground/85"
+            fadeFromClass="from-muted/95 via-muted/70"
+            expandLabel="Expand brief ▾"
+            collapseLabel="Collapse ▴"
+            expandAllSignal={expandAllSignal}
+            header={(toggle) => (
               <BoardMessageMeta
-                msg={reply}
+                msg={ticket.task!}
                 selectedAgent={selectedAgent}
                 onSelectAgent={onSelectAgent}
+                recipients={ticket.targetAgent ? [ticket.targetAgent] : []}
+                rightExtra={toggle}
               />
-              <div className={`${SWARM_MD_WRAPPER_CLASS} text-foreground`}>
-                <Markdown content={reply.text} className="text-[12px]! leading-[1.45]!" />
+            )}
+          />
+        </div>
+      )}
+
+      {/* Replies: collapsed by default (~3 lines) with explicit routing arrows and Read full toggle */}
+      {hasReplies && (
+        <div className="mt-2 space-y-2">
+          {ticket.replies.map((reply, idx) => {
+            const recipients = extractMessageRecipients(reply.text, reply.agent, knownNames);
+            let cleanedReply =
+              recipients.length === 1
+                ? stripLeadingTargetMention(reply.text, recipients[0]!)
+                : reply.text;
+            if (isDoneStatusMessage(reply)) {
+              cleanedReply = cleanedReply.replace(/^\s*(?:\*\*|\*|`|_)*\[done\](?:\*\*|\*|`|_)*[:,]?\s*/i, "");
+            }
+            return (
+              <div
+                key={`${reply.seq}-${reply.agent}-${idx}`}
+                className={idx > 0 ? "border-t border-border/50 pt-2" : undefined}
+              >
+                <CollapsibleMessageBody
+                  content={cleanedReply}
+                  maxHeightPx={REPLY_COLLAPSED_MAX_PX}
+                  expandAllSignal={expandAllSignal}
+                  header={(toggle) => (
+                    <BoardMessageMeta
+                      msg={reply}
+                      selectedAgent={selectedAgent}
+                      onSelectAgent={onSelectAgent}
+                      recipients={recipients}
+                      rightExtra={toggle}
+                    />
+                  )}
+                />
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -508,6 +702,82 @@ function SwarmBoardTicketCard({
               {formattedTargetSteps} {targetMember?.steps === 1 ? "step" : "steps"}
             </span>
           )}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function SwarmFeedMessageCard({
+  msg,
+  knownNames,
+  selectedAgent,
+  onSelectAgent,
+  expandAllSignal,
+}: {
+  msg: SwarmMessage;
+  knownNames: readonly string[];
+  selectedAgent: string | null;
+  onSelectAgent: (agent: string | null) => void;
+  expandAllSignal: ExpandAllSignal;
+}) {
+  const [expanded, setExpanded] = useState(expandAllSignal.expanded);
+
+  useEffect(() => {
+    if (expandAllSignal.epoch > 0) {
+      setExpanded(expandAllSignal.expanded);
+    }
+  }, [expandAllSignal.epoch, expandAllSignal.expanded]);
+
+  const recipients = useMemo(
+    () => extractMessageRecipients(msg.text, msg.agent, knownNames),
+    [knownNames, msg.agent, msg.text],
+  );
+  const summary = useMemo(
+    () => extractMessageSummaryLine(msg.text, { maxLen: 200 }),
+    [msg.text],
+  );
+  const tag = classifyMessageTag(msg);
+  const isBrief = tag === "brief";
+  const isDone = tag === "done";
+
+  return (
+    <article
+      className={`min-w-0 overflow-x-hidden rounded-md border px-2.5 py-2 text-xs transition-colors ${
+        isDone
+          ? "border-emerald-500/30 bg-card"
+          : isBrief
+            ? "border-border/75 bg-muted/20"
+            : "border-border bg-card"
+      }`}
+    >
+      <BoardMessageMeta
+        msg={msg}
+        selectedAgent={selectedAgent}
+        onSelectAgent={onSelectAgent}
+        recipients={recipients}
+        rightExtra={
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            {expanded ? "Collapse ▴" : "Read ▾"}
+          </button>
+        }
+      />
+      {expanded ? (
+        <div className={`mt-1 ${SWARM_MD_WRAPPER_CLASS} text-foreground`}>
+          <Markdown content={msg.text} className="text-[12px]! leading-[1.45]!" />
+        </div>
+      ) : (
+        <div
+          onClick={() => setExpanded(true)}
+          className="cursor-pointer line-clamp-2 text-[11.5px] leading-snug text-muted-foreground transition-colors hover:text-foreground"
+          title="Click to read full message"
+        >
+          {summary || msg.text}
         </div>
       )}
     </article>
@@ -567,11 +837,13 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
   const isVisible = experimental_useTabVisible();
   const rpc = useRpc<typeof swarmRpcContract>();
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const [boardMode, setBoardMode] = useState<"tasks" | "feed">("tasks");
   const [ticketFilter, setTicketFilter] = useState<"all" | "active" | "done">("all");
   const [activeView, setActiveView] = useState<"board" | "timeline">("board");
   const [newestFirst, setNewestFirst] = useState(false);
   const [planExpanded, setPlanExpanded] = useState(false);
   const [workersExpanded, setWorkersExpanded] = useState(true);
+  const [expandAllSignal, setExpandAllSignal] = useState<ExpandAllSignal>({ epoch: 0, expanded: false });
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   const [data, setData] = useState<SwarmBoardSnapshot | null>(null);
@@ -723,10 +995,12 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     screenshotQueueRef.current = [];
     screenshotQueuedKeysRef.current.clear();
     setSelectedAgent(null);
+    setBoardMode("tasks");
     setTicketFilter("all");
     setActiveView("board");
     setPlanExpanded(false);
     setWorkersExpanded(true);
+    setExpandAllSignal({ epoch: 0, expanded: false });
     setLightboxIndex(null);
     setData(null);
     setIsLoading(true);
@@ -804,26 +1078,45 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
     [data?.members],
   );
 
+  const allTickets = useMemo(
+    () => buildBoardTickets(data?.messages ?? [], data?.members ?? []),
+    [data?.messages, data?.members],
+  );
+
+  const knownNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const member of data?.members ?? []) names.add(member.name);
+    for (const msg of data?.messages ?? []) names.add(msg.agent);
+    return [...names];
+  }, [data?.members, data?.messages]);
+
   const memberCounts = useMemo(() => {
     let working = 0;
+    let done = 0;
     let active = 0;
     for (const member of data?.members ?? []) {
-      const state = resolveSwarmMemberState(member);
-      if (state !== "stopped") active += 1;
-      if (state === "working" || state === "thinking") working += 1;
+      const displayState = resolveSwarmMemberDisplayState(member, allTickets);
+      if (displayState !== "stopped") active += 1;
+      if (displayState === "working" || displayState === "thinking") working += 1;
+      else if (displayState === "done") done += 1;
     }
-    return { working, active, total: data?.members.length ?? 0 };
-  }, [data?.members]);
+    return { working, done, active, total: data?.members.length ?? 0 };
+  }, [allTickets, data?.members]);
 
   const erroredMembers = useMemo(
     () => (data?.members ?? []).filter((member) => !member.killed && Boolean(member.lastError)),
     [data?.members],
   );
 
-  const allTickets = useMemo(
-    () => buildBoardTickets(data?.messages ?? [], data?.members ?? []),
-    [data?.messages, data?.members],
-  );
+  const visibleFeedMessages = useMemo(() => {
+    const base = data?.messages ?? [];
+    const mention = selectedAgent ? swarmMentionPattern(selectedAgent) : null;
+    const filtered = selectedAgent
+      ? base.filter((msg) => msg.agent === selectedAgent || (mention !== null && mention.test(msg.text)))
+      : base;
+    const sorted = [...filtered].sort((a, b) => (newestFirst ? b.seq - a.seq : a.seq - b.seq));
+    return sorted;
+  }, [data?.messages, newestFirst, selectedAgent]);
 
   const progress = useMemo(
     () => computeSwarmProgress(allTickets, membersByName),
@@ -931,10 +1224,14 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
             <span>
-              {memberCounts.working > 0
-                ? `${memberCounts.working} working · ${memberCounts.active} active`
-                : `${memberCounts.active} active`}
-              {memberCounts.total > memberCounts.active ? ` / ${memberCounts.total} total` : ""}
+              {[
+                memberCounts.working > 0 ? `${memberCounts.working} working` : null,
+                memberCounts.done > 0 ? `${memberCounts.done} done` : null,
+                memberCounts.working === 0 && memberCounts.done === 0 ? `${memberCounts.active} active` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              {memberCounts.total > memberCounts.active ? ` (${memberCounts.active}/${memberCounts.total})` : ""}
             </span>
             <span>·</span>
             <span>
@@ -1099,7 +1396,9 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                             <div className="mt-1 flex flex-wrap gap-1">
                               {group.tasks.map((taskAgent) => {
                                 const taskMember = membersByName.get(taskAgent);
-                                const taskState = taskMember ? resolveSwarmMemberState(taskMember) : null;
+                                const taskState = taskMember
+                                  ? resolveSwarmMemberDisplayState(taskMember, allTickets)
+                                  : null;
                                 const isSel = selectedAgent === taskAgent;
                                 return (
                                   <button
@@ -1264,8 +1563,13 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   >
                     {workerMembers.map((member) => {
                       const isSelected = selectedAgent === member.name;
-                      const state = resolveSwarmMemberState(member);
-                      const statusLabel = formatMemberStatusLabel(member);
+                      const displayState = resolveSwarmMemberDisplayState(member, allTickets);
+                      const statusLabel =
+                        displayState === "done" ? "done" : formatMemberStatusLabel(member);
+                      const doneSummary =
+                        displayState === "done" || displayState === "stopped"
+                          ? getLatestDoneSummaryForAgent(member.name, allTickets, 84)
+                          : null;
                       const shortModel = shortModelName(member.model);
                       const stepsText = formatStepCount(member.steps);
                       return (
@@ -1277,13 +1581,16 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                           className={`flex min-w-0 flex-col justify-between gap-1 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
                             isSelected
                               ? "border-foreground/45 bg-accent text-foreground"
-                              : state === "error"
+                              : displayState === "error"
                                 ? "border-destructive/45 bg-destructive/10 text-foreground hover:bg-destructive/15"
-                                : "border-border bg-card text-foreground hover:bg-accent/60"
-                          } ${member.killed ? "opacity-60" : ""}`}
+                                : displayState === "done"
+                                  ? "border-emerald-500/25 bg-card text-foreground hover:bg-accent/60"
+                                  : "border-border bg-card text-foreground hover:bg-accent/60"
+                          } ${member.killed ? "opacity-75" : ""}`}
                           title={[
                             `${member.name} (${member.role})`,
                             `status: ${statusLabel}`,
+                            doneSummary ? `result: ${doneSummary}` : null,
                             member.activity ? `activity: ${member.activity}` : null,
                             member.steps !== null ? `steps: ${member.steps}` : null,
                             member.lastError ? `error: ${member.lastError}` : null,
@@ -1297,8 +1604,19 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                         >
                           <div className="flex items-center justify-between gap-1.5">
                             <div className="flex min-w-0 items-center gap-1.5">
-                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(state)}`} />
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberStateDotClass(displayState)}`} />
                               <span className="truncate font-medium">@{member.name}</span>
+                              {(displayState === "done" || (displayState === "stopped" && doneSummary)) && (
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${
+                                    displayState === "done"
+                                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                      : "bg-muted text-muted-foreground"
+                                  }`}
+                                >
+                                  done
+                                </span>
+                              )}
                               {member.workspaceMode && member.workspaceMode !== "inherit" && (
                                 <span className="shrink-0 rounded bg-muted px-1 py-0.2 text-[9.5px] text-muted-foreground">
                                   {member.workspaceMode}
@@ -1319,7 +1637,7 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                             >
                               {!member.killed && (member.lastError ?? member.activity)
                                 ? (member.lastError ?? member.activity)
-                                : statusLabel}
+                                : doneSummary ?? statusLabel}
                             </span>
                             {shortModel && (
                               <span className="shrink-0 rounded bg-muted/70 px-1 py-0.2 text-[9.5px] text-muted-foreground">
@@ -1376,7 +1694,32 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
           <section className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span>Board</span>
+                <div className="inline-flex rounded border border-border bg-card p-0.5 text-[10px] font-normal">
+                  <button
+                    type="button"
+                    aria-pressed={boardMode === "tasks"}
+                    onClick={() => setBoardMode("tasks")}
+                    className={`rounded px-1.5 py-0.5 transition-colors ${
+                      boardMode === "tasks"
+                        ? "bg-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Tasks ({ticketCounts.all})
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={boardMode === "feed"}
+                    onClick={() => setBoardMode("feed")}
+                    className={`rounded px-1.5 py-0.5 transition-colors ${
+                      boardMode === "feed"
+                        ? "bg-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Feed ({visibleFeedMessages.length})
+                  </button>
+                </div>
                 {selectedAgent && (
                   <button
                     type="button"
@@ -1394,30 +1737,42 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-1.5">
-                <div className="inline-flex rounded border border-border bg-card p-0.5 text-[10px] font-normal">
-                  {(
-                    [
-                      ["all", `All (${ticketCounts.all})`],
-                      ["active", `Active (${ticketCounts.active})`],
-                      ["done", `Done (${ticketCounts.done})`],
-                    ] as const
-                  ).map(([filterKey, label]) => (
-                    <button
-                      key={filterKey}
-                      type="button"
-                      aria-pressed={ticketFilter === filterKey}
-                      onClick={() => setTicketFilter(filterKey)}
-                      className={`rounded px-1.5 py-0.5 transition-colors ${
-                        ticketFilter === filterKey
-                          ? "bg-accent font-medium text-foreground"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {boardMode === "tasks" && (
+                  <div className="inline-flex rounded border border-border bg-card p-0.5 text-[10px] font-normal">
+                    {(
+                      [
+                        ["all", `All (${ticketCounts.all})`],
+                        ["active", `Active (${ticketCounts.active})`],
+                        ["done", `Done (${ticketCounts.done})`],
+                      ] as const
+                    ).map(([filterKey, label]) => (
+                      <button
+                        key={filterKey}
+                        type="button"
+                        aria-pressed={ticketFilter === filterKey}
+                        onClick={() => setTicketFilter(filterKey)}
+                        className={`rounded px-1.5 py-0.5 transition-colors ${
+                          ticketFilter === filterKey
+                            ? "bg-accent font-medium text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandAllSignal((prev) => ({ epoch: prev.epoch + 1, expanded: !prev.expanded }))
+                  }
+                  className="rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title={expandAllSignal.expanded ? "Collapse all posts" : "Expand all posts"}
+                >
+                  {expandAllSignal.expanded ? "Collapse all" : "Expand all"}
+                </button>
                 <button
                   type="button"
                   onClick={() => setNewestFirst((prev) => !prev)}
@@ -1429,7 +1784,39 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
               </div>
             </div>
 
-            {visibleTickets.length === 0 ? (
+            {boardMode === "feed" ? (
+              visibleFeedMessages.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+                  {selectedAgent ? `No posts involving @${selectedAgent} yet.` : "No board posts yet."}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {visibleFeedMessages.map((msg, idx) => {
+                    const dateKey = extractMessageDateKey(msg.time);
+                    const showDivider = dateKey !== null && dateKey !== lastDateKey;
+                    if (dateKey !== null) lastDateKey = dateKey;
+                    return (
+                      <div key={`${msg.seq}-${msg.agent}-${idx}`} className="space-y-1.5">
+                        {showDivider && (
+                          <div className="flex items-center gap-2 py-0.5 text-[10px] text-muted-foreground">
+                            <span className="h-px flex-1 bg-border/70" />
+                            <span>{formatDateDividerLabel(dateKey)}</span>
+                            <span className="h-px flex-1 bg-border/70" />
+                          </div>
+                        )}
+                        <SwarmFeedMessageCard
+                          msg={msg}
+                          knownNames={knownNames}
+                          selectedAgent={selectedAgent}
+                          onSelectAgent={setSelectedAgent}
+                          expandAllSignal={expandAllSignal}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : visibleTickets.length === 0 ? (
               <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
                 {selectedAgent
                   ? `No tickets involving @${selectedAgent} yet.`
@@ -1457,8 +1844,10 @@ function SwarmBoardTab({ threadId }: ExperimentalThreadTabProps) {
                         ticket={ticket}
                         status={status}
                         membersByName={membersByName}
+                        knownNames={knownNames}
                         selectedAgent={selectedAgent}
                         onSelectAgent={setSelectedAgent}
+                        expandAllSignal={expandAllSignal}
                       />
                     </div>
                   );
