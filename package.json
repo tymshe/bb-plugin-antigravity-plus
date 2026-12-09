@@ -40,6 +40,7 @@
     "maintenance.ts",
     "swarm-contract.ts",
     "swarm-board.ts",
+    "swarm-view.ts",
     "thread-error-status.ts",
     "acp-proxy.ts",
     "agy-fork.ts",

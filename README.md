@@ -105,8 +105,8 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, Antigravity Provider + renders it natively:
 
-- **Swarm side-panel tab.** Appears only on threads with an active swarm and opens automatically when a swarm starts (`autoOpenSwarmBoard`, on by default). Shows the swarm title, optional coordinator `plan.json` overview, clickable member roster with per-worker models and status, sort toggle, and Markdown posts with `brief`, `done`, and `blocked` badges.
-- **Swarm composer pill.** Shows `<title> · N active · M posts` above the composer so you can reopen the Swarm tab in one click.
+- **Swarm side-panel tab.** Appears automatically when a swarm starts (`autoOpenSwarmBoard`, on by default) and can be toggled anytime from the composer pill, composer `+` menu (**Open Swarm Board**), or Command Palette (**Antigravity: Toggle Swarm Board**). Shows the swarm title, `plan.json` and optional `view.json` overview with completion progress, live worker activity, step counts, and error alerts, ticketized brief-and-reply cards with collapsible long briefs and `All` / `Active` / `Done` filters, adaptive polling, and a **Timeline** view with BB's lightbox carousel for board `Screenshot:` posts.
+- **Swarm composer pill.** Shows `<title> · N working · M posts` (plus screenshot count when present) above the composer so you can toggle the Swarm tab in one click.
 - **Readable swarm timeline cards.** Formats `swarm` (`title`, `add`, `kill`, `status`, `models`, `model`), `post_message`, `read_board`, and `swarm_wait` calls clearly.
 - **Works on local and remote hosts.** The host reads `<appData>/brain/<conversationId>/.system_generated/swarm/` from the session's bound profile. Older bindings fall back to the host profile until the session opens or resumes.
 
@@ -212,7 +212,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 
 ```text
 BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy -> agy acp
-                                         \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
+                                         \-> Host RPCs (readSwarmBoard, readSwarmScreenshot, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
 On BB `0.51+`, `dialect.ts` sends initial `session/new` system prompts directly over `_meta.antigravity.systemPrompt.append`, and on `agy 1.5.23+` tip forking passes through native `session/fork`. The ACP proxy runs inside the plugin's host module to capture and refresh instructions across resumes and forks, provide prompt-lift and SQLite fork fallbacks on older hosts or CLIs, detect `/compact` failures, retry busy prompts, and send one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting.

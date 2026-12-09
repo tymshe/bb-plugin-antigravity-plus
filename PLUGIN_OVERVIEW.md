@@ -12,7 +12,7 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 - **Work in Auto, `/plan`, and `max` reasoning.** Unlock native approvals, planning, and `ask_question` cards.
 - **Follow progress in a live checklist.** Turn `update_steps` into BB's collapsible checklist and readable plan cards.
-- **Watch `/swarm` live.** Inspect the plan, roster, and board posts in a **Swarm** tab and composer pill.
+- **Watch `/swarm` live.** Track worker activity, steps, errors, ticketized briefs, progress, and board screenshots in a **Swarm** tab and composer pill.
 
 ## Keep threads, commands, and accounts intact
 
