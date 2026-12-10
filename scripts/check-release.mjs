@@ -588,8 +588,11 @@ for (const mod of appModules) {
   }
 }
 const appSource = stripComments(readUtf8("app.tsx"));
-if (!/import\s+\w+\s+from\s+["']\.\/package\.json["']/.test(appSource) || !appSource.includes("packageJson.version")) {
-  fail("app.tsx must derive its displayed version from ./package.json (packageJson.version) instead of hardcoding");
+if (
+  !/import\s+\w+\s+from\s+["']\.\/package\.json["']/.test(appSource) ||
+  !/\bPLUGIN_VERSION\s*=\s*packageJson\.version\b/.test(appSource)
+) {
+  fail("app.tsx must derive PLUGIN_VERSION from ./package.json (packageJson.version) instead of hardcoding");
 }
 const builtAppPath = join(ROOT, "dist/app.js");
 if (existsSync(builtAppPath)) {

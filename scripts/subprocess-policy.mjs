@@ -369,6 +369,7 @@ function inspectOptionsObject(optionsTokens) {
   const entries = splitTopLevel(optionsTokens, 1, optionsTokens.length - 1);
   let windowsHideTrue = false;
   let shadowedBySpread = false;
+  let nonFalseShell = false;
 
   for (const entry of entries) {
     if (entry.length === 0) continue;
@@ -377,6 +378,26 @@ function inspectOptionsObject(optionsTokens) {
       continue;
     }
     const key = entry[0];
+    const isShellKey =
+      (key.kind === "ident" && key.value === "shell") ||
+      (key.kind === "string" && key.value === "shell");
+    if (isShellKey) {
+      const isLiteralFalse =
+        entry.length === 3 &&
+        entry[1].kind === "punct" &&
+        entry[1].value === ":" &&
+        entry[2].kind === "ident" &&
+        entry[2].value === "false";
+      const isLiteralTrue =
+        entry.length === 3 &&
+        entry[1].kind === "punct" &&
+        entry[1].value === ":" &&
+        entry[2].kind === "ident" &&
+        entry[2].value === "true";
+      // Literal `shell: true` is already reported by the file-wide object property check.
+      if (!isLiteralFalse && !isLiteralTrue) nonFalseShell = true;
+      continue;
+    }
     const isWindowsHideKey =
       (key.kind === "ident" && key.value === "windowsHide") ||
       (key.kind === "string" && key.value === "windowsHide");
@@ -391,13 +412,16 @@ function inspectOptionsObject(optionsTokens) {
     }
   }
 
+  if (nonFalseShell) {
+    return { isLiteral: true, windowsHideTrue, nonFalseShell: true, reason: "sets non-false shell option in subprocess options" };
+  }
   if (shadowedBySpread) {
-    return { isLiteral: true, windowsHideTrue: false, reason: "windowsHide: true is followed by an object spread that can override it" };
+    return { isLiteral: true, windowsHideTrue: false, nonFalseShell: false, reason: "windowsHide: true is followed by an object spread that can override it" };
   }
   if (!windowsHideTrue) {
-    return { isLiteral: true, windowsHideTrue: false, reason: "missing top-level windowsHide: true in subprocess options" };
+    return { isLiteral: true, windowsHideTrue: false, nonFalseShell: false, reason: "missing top-level windowsHide: true in subprocess options" };
   }
-  return { isLiteral: true, windowsHideTrue: true, reason: null };
+  return { isLiteral: true, windowsHideTrue: true, nonFalseShell: false, reason: null };
 }
 
 function findShellFlagInArgs(argTokens) {
@@ -556,13 +580,20 @@ export function findSubprocessPolicyViolations(file, source) {
           else if (st.value === "}") brace -= 1;
           else if (st.value === ";" && paren === 0 && bracket === 0 && brace === 0) break;
         }
-        if (paren === 0 && bracket === 0 && brace === 0 && st.kind === "ident") {
+        if (bracket === 0 && brace === 0 && st.kind === "ident") {
           const prevTok = tokens[j - 1];
           const nextTok = tokens[j + 1];
+          const isPromisifyArg =
+            paren === 1 &&
+            prevTok?.kind === "punct" &&
+            prevTok.value === "(" &&
+            tokens[j - 2]?.kind === "ident" &&
+            tokens[j - 2].value === "promisify";
           const isValueRef =
+            (paren === 0 || isPromisifyArg) &&
             !(prevTok?.kind === "punct" && (prevTok.value === "." || prevTok.value === "?.")) &&
             !(prevTok?.kind === "ident" && prevTok.value === "typeof") &&
-            !(nextTok?.kind === "punct" && nextTok.value === "(");
+            !(nextTok?.kind === "punct" && (nextTok.value === "(" || nextTok.value === "?."));
           if (isValueRef) {
             if (trackedDirect.has(st.value)) trackedDirect.add(alias);
             if (forbiddenDirect.has(st.value)) forbiddenDirect.add(alias);
@@ -638,15 +669,21 @@ export function findSubprocessPolicyViolations(file, source) {
       continue;
     }
 
-    // Direct call: `<callee>(...)`
-    if (tokens[i + 1]?.kind !== "punct" || tokens[i + 1].value !== "(") continue;
+    // Direct call: `<callee>(...)` or `<callee>?.(...)`
+    const isOptionalCall =
+      tokens[i + 1]?.kind === "punct" &&
+      tokens[i + 1].value === "?." &&
+      tokens[i + 2]?.kind === "punct" &&
+      tokens[i + 2].value === "(";
+    const isDirectCall = tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(";
+    if (!isDirectCall && !isOptionalCall) continue;
 
     const prev = tokens[i - 1];
     const isMemberCall = prev?.kind === "punct" && (prev.value === "." || prev.value === "?.");
     const isDeclaration = prev?.kind === "ident" && (prev.value === "function" || prev.value === "class" || prev.value === "get" || prev.value === "set");
     if (isMemberCall || isDeclaration) continue;
 
-    const openParen = i + 1;
+    const openParen = isOptionalCall ? i + 2 : i + 1;
     const closeParen = findMatchingClose(tokens, openParen, "(", ")");
     if (closeParen < 0) continue;
 
@@ -689,7 +726,7 @@ function checkTrackedCall(file, callee, line, tokens, openParen, closeParen, vio
   }
 
   const check = inspectOptionsObject(optionsTokens);
-  if (!check.windowsHideTrue) {
+  if (check.nonFalseShell || !check.windowsHideTrue) {
     violations.push(`${file}:${line} ${callee} ${check.reason}`);
   }
 }

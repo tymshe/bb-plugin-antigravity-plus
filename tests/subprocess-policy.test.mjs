@@ -89,6 +89,19 @@ test('rejects windowsHide bypasses, spreads after windowsHide, aliases, and shel
     const cp2 = require("child_process");
   `;
   assert.equal(findSubprocessPolicyViolations('a.ts', dynamicChildProcess).length, 2);
+
+  const nonFalseShellAndPromisify = `
+    import { execFile, spawn } from "node:child_process";
+    import { promisify } from "node:util";
+    const run = promisify(execFile);
+    await run("agy", ["--version"], { timeout: 5_000 });
+    await run?.("agy", ["--version"], { timeout: 5_000 });
+    spawn("agy", ["acp"], { shell: process.platform === "win32", windowsHide: true });
+    spawn("agy", ["acp"], { shell: "/bin/sh", windowsHide: true });
+    spawn("agy", ["acp"], { shell, windowsHide: true });
+  `;
+  const extraViolations = findSubprocessPolicyViolations('a.ts', nonFalseShellAndPromisify);
+  assert.equal(extraViolations.length, 5);
 });
 
 test('allows compliant subprocess calls, non-subprocess exec methods, and strings/regexes', () => {
