@@ -192,6 +192,7 @@ export async function readAntigravityInstallationStatus(
         cwd: options.cwd,
         env,
         timeout: 10_000,
+        windowsHide: true,
       });
       return parseAgyVersion(`${stdout}\n${stderr}`) ?? null;
     } catch {

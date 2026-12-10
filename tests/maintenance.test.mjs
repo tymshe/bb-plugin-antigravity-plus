@@ -226,3 +226,22 @@ test('maps linux musl and windows platforms to matching manifest names', async (
   assert.ok(requested.includes('https://updater.example.test/manifests/linux_amd64_musl.json'));
   assert.ok(requested.includes('https://updater.example.test/manifests/windows_arm64.json'));
 });
+
+test('passes windowsHide: true and sanitized env when probing agy --version', async () => {
+  const calls = [];
+  const status = await readAntigravityInstallationStatus({
+    cwd: '/work',
+    env: { PATH: '/usr/local/bin', ELECTRON_RUN_AS_NODE: '1' },
+    resolveCommand: () => '/usr/local/bin/agy',
+    execFile: async (file, args, opts) => {
+      calls.push({ file, args, opts });
+      return { stdout: '1.5.27\n', stderr: '' };
+    },
+  });
+  assert.equal(status.currentVersion, '1.5.27');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, '/usr/local/bin/agy');
+  assert.deepEqual(calls[0].args, ['--version']);
+  assert.equal(calls[0].opts?.windowsHide, true);
+  assert.equal(calls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
+});

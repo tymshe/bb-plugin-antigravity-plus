@@ -8,8 +8,9 @@ resumes, forks, changes accounts, or shuts down.
 
 - Read auth metadata through `auth-state.ts`. Never read credentials, token
   files, or OS Keychain entries. Use synthetic data in tests and screenshots.
-- Use `execFile` or an argument-vector `spawn` with the shell disabled. Strip
-  `ELECTRON_RUN_AS_NODE` before launching agy or probing its CLI.
+- Use `execFile` or an argument-vector `spawn` with the shell disabled and
+  `windowsHide: true`. Strip `ELECTRON_RUN_AS_NODE` before launching agy or
+  probing its CLI.
 - Preserve BB's permission policy, including sandbox-escape prompts and
   disabled native subagents. Keep the existing BB bridge tool policy scoped
   to its unambiguous server.
@@ -91,7 +92,7 @@ resumes, forks, changes accounts, or shuts down.
 | --- | --- | --- |
 | Auth metadata only and no subprocesses in auth, quota, or policy modules | Release gate and auth tests | Static and behavioral |
 | Browser-reachable `app.tsx` modules stay free of `node:*` and `/host`; startup never calls `providers.setEnabled` or duplicates RPC methods | Release gate and coexistence tests | Static and runtime |
-| Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
+| Argument-vector subprocesses (`windowsHide: true`, no shell), sanitized probes, and newline-only framing (no `node:readline`) | Release gate (`scripts/subprocess-policy.mjs`) and host/proxy/probe tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
 | Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |

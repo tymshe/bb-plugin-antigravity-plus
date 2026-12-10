@@ -270,6 +270,7 @@ export async function readAntigravityProviderUsage(options?: {
         env,
         timeout: USAGE_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
+        windowsHide: true,
       },
     );
     const combined = `${stdout}\n${stderr}`;

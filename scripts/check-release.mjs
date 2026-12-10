@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { findSubprocessPolicyViolations } from "./subprocess-policy.mjs";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -491,33 +492,11 @@ function stripComments(source) {
 }
 
 for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name))) {
-  const source = stripComments(readUtf8(file));
-  const shell = /(?:\bshell|["']shell["'])\s*:\s*true\b/.test(source);
-  const spawnNames = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
-  for (const [, specifiers] of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*["'](?:node:)?child_process["']/g)) {
-    for (const part of specifiers.split(",")) {
-      const match = /^\s*(spawn|spawnSync|execFile|execFileSync)(?:\s+as\s+([\w$]+))?\s*$/.exec(part);
-      if (match?.[2]) spawnNames.add(match[2]);
-    }
+  const rawSource = readUtf8(file);
+  for (const violation of findSubprocessPolicyViolations(file, rawSource)) {
+    fail(violation);
   }
-  const namespaces = [...source.matchAll(
-    /import\s+(?:\*\s+as\s+)?([\w$]+)\s+from\s*["'](?:node:)?child_process["']/g,
-  )].map(([, name]) => name.replaceAll("$", "\\$"));
-  const spawnPattern = [
-    ...[...spawnNames].map(name => `(?<![.\\w$])${name.replaceAll("$", "\\$")}`),
-    ...namespaces.map(ns => `\\b${ns}\\s*\\.\\s*(?:spawn|spawnSync|execFile|execFileSync)`),
-  ].join("|");
-  const shellCommand = new RegExp(
-    `(?:${spawnPattern})\\s*\\([^,;\\n]+,\\s*\\[[^\\]]*["'](?:-[a-z]*c|\\/c|-command|-encodedcommand)["']`,
-    "i",
-  ).test(source);
-  // SQLite and RegExp also have an exec method. Match direct calls and child_process imports.
-  const exec = /(?<![.\w$])(?:exec|execSync)\s*\((?![^()\n]*\)\s*:)/.test(source) ||
-    /import\s*\{[^}]*\b(?:exec|execSync)\b[^}]*\}\s*from\s*["'](?:node:)?child_process["']/.test(source);
-  const namespaceCalls = namespaces.some((escaped) =>
-    new RegExp(`\\b${escaped}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(source),
-  );
-  if (shell || shellCommand || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
+  const source = stripComments(rawSource);
   const readlineImport =
     /(?:\bfrom|\bimport)\s*["'](?:node:)?readline(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?readline(?:\/promises)?["']\s*\)/.test(source);
   if (readlineImport) {

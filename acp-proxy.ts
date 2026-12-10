@@ -1517,7 +1517,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const pendingLaunch = disabled ? {} : consumePendingLaunch(stateDir, threadId, log);
   if (stateDir && !disabled) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = sanitizeSubprocessEnv();
-  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv, shell: false });
+  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv, shell: false, windowsHide: true });
   // Hold agy's stderr until it answers (or briefly), so an outdated-CLI explanation can lead the error bb shows.
   let answered = false;
   let held: Buffer[] | undefined = [];
@@ -1568,7 +1568,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   });
   child.on("close", (code, signal) => {
     if (!answered && code !== 0 && held) {
-      const outdated = describeOutdatedAgy(command, () => execFileSync(command, ["--version"], { encoding: "utf8", timeout: 10_000, env: childEnv }));
+      const outdated = describeOutdatedAgy(command, () => execFileSync(command, ["--version"], { encoding: "utf8", timeout: 10_000, env: childEnv, windowsHide: true }));
       if (outdated) process.stderr.write(`${outdated}\n`);
     }
     releaseStderr();

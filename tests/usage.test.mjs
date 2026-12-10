@@ -264,6 +264,21 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   });
   assert.deepEqual(notInstalled, { supported: true, usage: { status: 'not_installed' } });
 
+  const probeCalls = [];
+  const okProbe = await readAntigravityProviderUsage({
+    cwd: '/work',
+    env: { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' },
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async (file, args, opts) => {
+      probeCalls.push({ file, args, opts });
+      return { stdout: SAMPLE_USAGE_JSON, stderr: '' };
+    },
+  });
+  assert.equal(okProbe.usage.status, 'ok');
+  assert.equal(probeCalls.length, 1);
+  assert.equal(probeCalls[0].opts?.windowsHide, true);
+  assert.equal(probeCalls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
+
   const unauth = await readAntigravityProviderUsage({
     resolveCommand: () => '/usr/bin/agy',
     execFile: async () => {
