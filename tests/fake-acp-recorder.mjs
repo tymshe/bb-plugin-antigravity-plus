@@ -9,12 +9,15 @@ import { homedir } from 'node:os';
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const bridgeTest = Boolean(process.env.AGY_TEST_SPAWNS);
 const sessionId = bridgeTest ? '9a6a33d2-0afa-4caa-9e67-30de71f632d5' : 'rec-session';
-function flag(name, fallback) {
-  const index = process.argv.indexOf(name, 2);
-  return (index >= 0 ? process.argv[index + 1] : undefined) ?? fallback;
+function flag(names, fallback) {
+  for (const name of names) {
+    const index = process.argv.indexOf(name, 2);
+    if (index >= 0 && process.argv[index + 1] !== undefined) return process.argv[index + 1];
+  }
+  return fallback;
 }
-const geminiDir = resolve(homedir(), flag('--gemini-dir', '.gemini'));
-const appData = flag('--app-data-dir', 'antigravity-cli');
+const geminiDir = resolve(homedir(), flag(['--gemini_dir', '--gemini-dir'], '.gemini'));
+const appData = flag(['--app_data_dir', '--app-data-dir'], 'antigravity-cli');
 const appDataDir = isAbsolute(appData) ? appData : join(geminiDir, appData);
 let stepIndex = 0;
 let prompts = 0;

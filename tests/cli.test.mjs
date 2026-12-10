@@ -72,7 +72,7 @@ test('explicit executable paths are preserved', () => {
   assert.equal(request.params.providerOptions.acpLaunchSpec.command, process.execPath);
 });
 
-test('profile directory env vars append --gemini-dir and --app-data-dir to acp launch args', () => {
+test('profile directory env vars append --gemini_dir and --app_data_dir to acp launch args', () => {
   for (const nested of [false, true]) {
     const spec = { command: process.execPath, args: ['acp', '--disable-telemetry'], env: {} };
     const envVars = {
@@ -88,9 +88,9 @@ test('profile directory env vars append --gemini-dir and --app-data-dir to acp l
     assert.deepEqual(spec.args, [
       'acp',
       '--disable-telemetry',
-      '--gemini-dir',
+      '--gemini_dir',
       '/var/lib/bb/agy-profiles/acct-1/.gemini',
-      '--app-data-dir',
+      '--app_data_dir',
       'antigravity-cli',
     ]);
   }

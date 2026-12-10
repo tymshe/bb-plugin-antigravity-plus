@@ -267,7 +267,12 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   const probeCalls = [];
   const okProbe = await readAntigravityProviderUsage({
     cwd: '/work',
-    env: { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' },
+    env: {
+      PATH: '/usr/bin',
+      ELECTRON_RUN_AS_NODE: '1',
+      BB_ANTIGRAVITY_GEMINI_DIR: '/profiles/acct/.gemini',
+      BB_ANTIGRAVITY_APP_DATA_DIR: 'antigravity-cli',
+    },
     resolveCommand: () => '/usr/bin/agy',
     execFile: async (file, args, opts) => {
       probeCalls.push({ file, args, opts });
@@ -276,6 +281,16 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   });
   assert.equal(okProbe.usage.status, 'ok');
   assert.equal(probeCalls.length, 1);
+  assert.deepEqual(probeCalls[0].args, [
+    '-p',
+    '/usage',
+    '--output-format',
+    'json',
+    '--gemini_dir',
+    '/profiles/acct/.gemini',
+    '--app_data_dir',
+    'antigravity-cli',
+  ]);
   assert.equal(probeCalls[0].opts?.windowsHide, true);
   assert.equal(probeCalls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
 
