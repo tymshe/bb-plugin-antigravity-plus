@@ -413,11 +413,15 @@ export function registerAntigravityUsageSource(
     lastFreshGeneration: number;
   }
   const cache = new Map<string, ResourceCacheEntry>();
+  type LoadResourceOutcome = {
+    observation: CachedObservation;
+    superseded: boolean;
+  };
   const inflight = new Map<string, {
     refresh: boolean;
     generation: number;
     authStamp: string | null;
-    promise: Promise<CachedObservation>;
+    promise: Promise<LoadResourceOutcome>;
   }>();
   let globalGeneration = 0;
   const hostGenerations = new Map<string, number>();
@@ -463,12 +467,12 @@ export function registerAntigravityUsageSource(
     expectedGeneration: number,
     observedAuthStamp: string | null,
     hostState: HostLookupResult,
-  ): Promise<CachedObservation> => {
+  ): Promise<LoadResourceOutcome> => {
     const [hostId, providerId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
     const entry = cache.get(resourceId);
     const previous = entry?.observation;
-    const unavailable = (message: string): CachedObservation =>
-      getResourceOutputSchema.parse({
+    const unavailable = (message: string): LoadResourceOutcome => ({
+      observation: getResourceOutputSchema.parse({
         accountKey: previous?.accountKey ?? null,
         observedAt: previous?.observedAt ?? null,
         usage: {
@@ -477,7 +481,9 @@ export function registerAntigravityUsageSource(
           planLabel: null,
           message,
         },
-      });
+      }),
+      superseded: false,
+    });
 
     if (hostState.kind === "not_found") {
       evictResource(resourceId);
@@ -509,7 +515,7 @@ export function registerAntigravityUsageSource(
       previous.observedAt !== null &&
       Date.now() - previous.observedAt < USAGE_CACHE_TTL_MS
     ) {
-      return previous;
+      return { observation: previous, superseded: false };
     }
 
     try {
@@ -545,20 +551,25 @@ export function registerAntigravityUsageSource(
       const postFetchAuthStamp = observedAuthStamp !== null ? await readAuthStamp(hostId) : null;
       const stampMovedMidFetch =
         postFetchAuthStamp !== null && observedAuthStamp !== null && postFetchAuthStamp !== observedAuthStamp;
-      if (!disposed && generationForHost(hostId) === expectedGeneration && !stampMovedMidFetch) {
+      const superseded = generationForHost(hostId) !== expectedGeneration || stampMovedMidFetch;
+      if (!disposed && !superseded) {
         cache.set(resourceId, {
           observation: result,
           authStamp: observedAuthStamp ?? entry?.authStamp ?? null,
           lastFreshGeneration: rawUsage.status === "ok" ? expectedGeneration : entry?.lastFreshGeneration ?? 0,
         });
       }
-      return result;
+      return { observation: result, superseded };
     } catch {
       return unavailable("Usage could not be collected from this machine.");
     }
   };
 
-  const collectResource = async (resourceId: string, refresh: boolean): Promise<CachedObservation> => {
+  const collectResource = async (
+    resourceId: string,
+    refresh: boolean,
+    retryDepth = 0,
+  ): Promise<CachedObservation> => {
     const [hostId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
     const hostState = await lookupHost(hostId);
     const currentAuthStamp = hostState.kind === "connected" ? await readAuthStamp(hostId) : null;
@@ -569,16 +580,44 @@ export function registerAntigravityUsageSource(
     if (existing) {
       const stampChanged = currentAuthStamp !== null && currentAuthStamp !== existing.authStamp;
       if (existing.generation === currentGeneration && !stampChanged && (!refresh || existing.refresh)) {
-        return existing.promise;
+        const outcome = await existing.promise;
+        if (outcome.superseded && !disposed && retryDepth < 1) {
+          return collectResource(resourceId, true, retryDepth + 1);
+        }
+        return outcome.observation;
       }
       await existing.promise.catch(() => {});
-      return collectResource(resourceId, refresh);
+      return collectResource(resourceId, refresh, retryDepth);
     }
-    const promise = loadResource(resourceId, refresh, currentGeneration, currentAuthStamp, hostState).finally(() => {
-      if (inflight.get(resourceId)?.promise === promise) inflight.delete(resourceId);
+    const cachedEntry = cache.get(resourceId);
+    const needsGenerationRefresh =
+      currentGeneration > 0 && (cachedEntry?.lastFreshGeneration ?? 0) < currentGeneration;
+    const authStampChanged =
+      currentAuthStamp !== null && currentAuthStamp !== (cachedEntry?.authStamp ?? null);
+    const effectiveRefresh = refresh || needsGenerationRefresh || authStampChanged;
+
+    let promise!: Promise<LoadResourceOutcome>;
+    promise = loadResource(resourceId, refresh, currentGeneration, currentAuthStamp, hostState).then(
+      outcome => {
+        if (inflight.get(resourceId)?.promise === promise) inflight.delete(resourceId);
+        return outcome;
+      },
+      error => {
+        if (inflight.get(resourceId)?.promise === promise) inflight.delete(resourceId);
+        throw error;
+      },
+    );
+    inflight.set(resourceId, {
+      refresh: effectiveRefresh,
+      generation: currentGeneration,
+      authStamp: currentAuthStamp,
+      promise,
     });
-    inflight.set(resourceId, { refresh, generation: currentGeneration, authStamp: currentAuthStamp, promise });
-    return promise;
+    const outcome = await promise;
+    if (outcome.superseded && !disposed && retryDepth < 1) {
+      return collectResource(resourceId, true, retryDepth + 1);
+    }
+    return outcome.observation;
   };
 
   bb.rpc.register(

@@ -236,7 +236,7 @@ test('generation-aware usage invalidation prevents an inflight old-account fetch
   });
 
   const oldResult = await inflightOldA;
-  assert.equal(oldResult.usage.windows[0].usedPercent, 95);
+  assert.equal(oldResult.usage.windows[0].usedPercent, 5);
 
   // Post-reload fetch must NOT reuse the stale 95% response and must force refresh=true past BB's memo.
   const freshResult = await postReloadA;
@@ -334,8 +334,9 @@ test('usage cache auto-invalidates when host auth state stamp changes and discar
       windows: [{ label: 'Gemini 5h', usedPercent: 99, resetsAt: '2026-12-01T00:00:00.000Z', kind: 'custom', model: null }],
     },
   });
-  await inflightFetch;
+  const origAfterSwitch = await inflightFetch;
   const freshAfterSwitch = await concurrentPostSwitch;
+  assert.equal(origAfterSwitch.usage.windows[0].usedPercent, 4);
   assert.equal(freshAfterSwitch.usage.windows[0].usedPercent, 4);
   assert.equal(hostAFetchCount, 4);
 

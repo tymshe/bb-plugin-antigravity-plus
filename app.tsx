@@ -38,6 +38,7 @@ import {
   classifyBoardTicketStatus,
   classifyMessageTag,
   computeSwarmProgress,
+  createSwarmAutoOpenController,
   extractMessageDateKey,
   extractMessageRecipients,
   extractMessageSummaryLine,
@@ -104,8 +105,10 @@ const SWARM_TAB_TARGET = {
   title: "Swarm",
 };
 
-const autoOpenedSwarms = new Set<string>();
-const knownAbsentSwarmThreads = new Set<string>();
+const swarmAutoOpenController = createSwarmAutoOpenController({
+  recentWindowMs: RECENT_SWARM_AUTO_OPEN_WINDOW_MS,
+  maxEntries: MAX_TRACKED_THREAD_SET,
+});
 const manuallyOpenedSwarmThreads = new Set<string>();
 const pendingSwarmOpenThreads = new Set<string>();
 const knownOtherProviderThreads = new Set<string>();
@@ -216,13 +219,6 @@ function RefreshGlyph({ className }: { className?: string }) {
   );
 }
 
-function isRecentSwarm(createdAt: string | null): boolean {
-  if (!createdAt) return false;
-  const parsed = Date.parse(createdAt);
-  if (!Number.isFinite(parsed)) return false;
-  return Date.now() - parsed <= RECENT_SWARM_AUTO_OPEN_WINDOW_MS;
-}
-
 function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
   const visibilityTick = useSwarmVisibilityTick();
   const { values } = useSettings();
@@ -240,8 +236,6 @@ function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
   const autoOpenEnabled = values?.autoOpenSwarmBoard !== false;
   const manuallyOpened = manuallyOpenedSwarmThreads.has(threadId);
 
-  const prevStateRef = useRef<{ threadId: string; exists: boolean } | null>(null);
-
   useEffect(() => {
     if (pendingSwarmOpenThreads.has(threadId)) {
       try {
@@ -254,33 +248,10 @@ function useSwarmTabVisible({ threadId }: ExperimentalThreadTabProps): boolean {
 
     if (!hasData) return;
 
-    const prev = prevStateRef.current;
-    const transitionedToLive =
-      (prev !== null && prev.threadId === threadId && !prev.exists && exists) ||
-      (exists && knownAbsentSwarmThreads.has(threadId));
-    prevStateRef.current = { threadId, exists };
-    if (!exists) {
-      addBoundedSetEntry(knownAbsentSwarmThreads, threadId);
-      return;
-    }
-    knownAbsentSwarmThreads.delete(threadId);
-
-    if (!autoOpenEnabled) return;
-    const key = `${threadId}:${swarmId ?? "default"}`;
-    if (autoOpenedSwarms.has(key)) return;
-
-    if (!transitionedToLive && !isRecentSwarm(createdAt)) {
-      return;
-    }
-
-    try {
-      const opened = panel.openTab(SWARM_TAB_TARGET);
-      if (opened) {
-        addBoundedSetEntry(autoOpenedSwarms, key);
-      }
-    } catch {
-      // Ignore surfaces without a side panel.
-    }
+    swarmAutoOpenController.observeAndAutoOpen(
+      { threadId, exists, swarmId, createdAt, autoOpenEnabled },
+      () => panel.openTab(SWARM_TAB_TARGET),
+    );
   }, [autoOpenEnabled, createdAt, exists, hasData, panel, swarmId, threadId, visibilityTick]);
 
   return exists || manuallyOpened;
@@ -2329,7 +2300,7 @@ function useSwarmContextSegmentVisible({ threadId }: ExperimentalThreadContextSe
   const exists = Boolean(query.data?.exists);
   useEffect(() => {
     if (query.data !== undefined && !exists) {
-      addBoundedSetEntry(knownAbsentSwarmThreads, threadId);
+      swarmAutoOpenController.recordAbsent(threadId);
     }
   }, [exists, query.data, threadId]);
   return exists;
@@ -2352,21 +2323,12 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
 
   // Auto-open the closable Swarm tab once when a new swarm starts on this thread.
   useEffect(() => {
-    if (!exists || !autoOpenEnabled) return;
-    const key = `${threadId}:${swarmId ?? "default"}`;
-    if (autoOpenedSwarms.has(key)) return;
-    const transitionedToLive = knownAbsentSwarmThreads.has(threadId);
-    if (!transitionedToLive && !isRecentSwarm(createdAt)) return;
-    knownAbsentSwarmThreads.delete(threadId);
-    try {
-      const opened = panel.openTab(SWARM_TAB_TARGET);
-      if (opened) {
-        addBoundedSetEntry(autoOpenedSwarms, key);
-      }
-    } catch {
-      // Ignore surfaces without a side panel.
-    }
-  }, [autoOpenEnabled, createdAt, exists, panel, swarmId, threadId]);
+    if (!data || !exists) return;
+    swarmAutoOpenController.observeAndAutoOpen(
+      { threadId, exists, swarmId, createdAt, autoOpenEnabled },
+      () => panel.openTab(SWARM_TAB_TARGET),
+    );
+  }, [autoOpenEnabled, createdAt, data, exists, panel, swarmId, threadId]);
 
   const summaryText = useMemo(() => {
     if (!data?.exists) return null;

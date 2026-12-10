@@ -10,6 +10,7 @@ import {
   computeSwarmProgress,
   computeSwarmWaterfall,
   countPostsByAgent,
+  createSwarmAutoOpenController,
   extractMessageDateKey,
   extractMessageRecipients,
   extractMessageSummaryLine,
@@ -708,4 +709,115 @@ test("shortModelFamilyHint and buildSwarmTreeModel unify plan branches, mixed mo
   assert.equal(adhocTree.directWorkers[0].children.length, 1);
   assert.equal(adhocTree.directWorkers[0].children[0].name, "verifier");
   assert.equal(adhocTree.directWorkers[0].children[0].completedWithDone, true);
+});
+
+test("createSwarmAutoOpenController preserves absent-to-live marker until openTab succeeds and opens once", () => {
+  const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+  const oldCreatedAt = "2026-12-10T11:30:00.000Z";
+  const recentCreatedAt = "2026-12-10T11:59:30.000Z";
+  const controller = createSwarmAutoOpenController({ recentWindowMs: 120_000, maxEntries: 2 });
+
+  // Thread observed absent, then transitions to live outside the recent window:
+  // failed or throwing openTab calls must NOT consume the transition marker.
+  controller.recordAbsent("thr_1");
+  let attempts = 0;
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_1", exists: true, swarmId: "sw_1", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { attempts += 1; return false; },
+    ),
+    false,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_1", exists: true, swarmId: "sw_1", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { attempts += 1; throw new Error("no side panel"); },
+    ),
+    false,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_1", exists: true, swarmId: "sw_1", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { attempts += 1; return true; },
+    ),
+    true,
+  );
+  assert.equal(attempts, 3);
+
+  // Once opened, subsequent renders do not reopen the closable tab.
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_1", exists: true, swarmId: "sw_1", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { attempts += 1; return true; },
+    ),
+    false,
+  );
+  assert.equal(attempts, 3);
+
+  // Auto-open disabled consumes the transition marker so toggling it on later does not surprise-open old swarms.
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_2", exists: false, swarmId: null, createdAt: null, autoOpenEnabled: false, nowMs },
+      () => { throw new Error("should not call openTab when absent"); },
+    ),
+    false,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_2", exists: true, swarmId: "sw_2", createdAt: oldCreatedAt, autoOpenEnabled: false, nowMs },
+      () => { throw new Error("should not call openTab when disabled"); },
+    ),
+    false,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_2", exists: true, swarmId: "sw_2", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { throw new Error("should not reopen after disabled transition"); },
+    ),
+    false,
+  );
+
+  // Unseen old swarm never auto-opens; unseen recent swarm retries until opened once.
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_old", exists: true, swarmId: "sw_old", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { throw new Error("old unseen swarm must not auto-open"); },
+    ),
+    false,
+  );
+  let recentAttempts = 0;
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_recent", exists: true, swarmId: "sw_recent", createdAt: recentCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { recentAttempts += 1; return false; },
+    ),
+    false,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_recent", exists: true, swarmId: "sw_recent", createdAt: recentCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { recentAttempts += 1; return true; },
+    ),
+    true,
+  );
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_recent", exists: true, swarmId: "sw_recent", createdAt: recentCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { recentAttempts += 1; return true; },
+    ),
+    false,
+  );
+  assert.equal(recentAttempts, 2);
+
+  // Bounded eviction drops oldest absent entry past maxEntries=2.
+  controller.recordAbsent("thr_a");
+  controller.recordAbsent("thr_b");
+  controller.recordAbsent("thr_c");
+  assert.equal(
+    controller.observeAndAutoOpen(
+      { threadId: "thr_a", exists: true, swarmId: "sw_a", createdAt: oldCreatedAt, autoOpenEnabled: true, nowMs },
+      () => { throw new Error("evicted absent marker should not trigger"); },
+    ),
+    false,
+  );
 });

@@ -1447,3 +1447,89 @@ export function buildSwarmTreeModel(input: {
     waterfall,
   };
 }
+
+export interface SwarmAutoOpenObservation {
+  threadId: string;
+  exists: boolean;
+  swarmId: string | null;
+  createdAt: string | null;
+  autoOpenEnabled: boolean;
+  nowMs?: number;
+}
+
+export interface SwarmAutoOpenController {
+  recordAbsent(threadId: string): void;
+  observeAndAutoOpen(input: SwarmAutoOpenObservation, openTab: () => boolean): boolean;
+}
+
+function addBoundedEntry(set: Set<string>, value: string, maxEntries: number): void {
+  if (set.has(value)) return;
+  if (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function isRecentSwarmTimestamp(
+  createdAt: string | null,
+  nowMs: number,
+  recentWindowMs: number,
+): boolean {
+  if (!createdAt) return false;
+  const parsed = Date.parse(createdAt);
+  if (!Number.isFinite(parsed)) return false;
+  return nowMs - parsed <= recentWindowMs;
+}
+
+/**
+ * Coordinates one-time Swarm tab auto-open across thread surfaces.
+ * Preserves the absent-to-live transition marker when openTab() returns false or throws
+ * so another surface with a live side panel can still open the tab once.
+ */
+export function createSwarmAutoOpenController({
+  recentWindowMs = 2 * 60 * 1000,
+  maxEntries = 256,
+}: {
+  recentWindowMs?: number;
+  maxEntries?: number;
+} = {}): SwarmAutoOpenController {
+  const knownAbsent = new Set<string>();
+  const autoOpened = new Set<string>();
+
+  return {
+    recordAbsent(threadId) {
+      addBoundedEntry(knownAbsent, threadId, maxEntries);
+    },
+    observeAndAutoOpen(input, openTab) {
+      if (!input.exists) {
+        addBoundedEntry(knownAbsent, input.threadId, maxEntries);
+        return false;
+      }
+
+      const key = `${input.threadId}:${input.swarmId ?? "default"}`;
+      if (!input.autoOpenEnabled || autoOpened.has(key)) {
+        knownAbsent.delete(input.threadId);
+        return false;
+      }
+
+      const transitionedToLive = knownAbsent.has(input.threadId);
+      const nowMs = input.nowMs ?? Date.now();
+      if (!transitionedToLive && !isRecentSwarmTimestamp(input.createdAt, nowMs, recentWindowMs)) {
+        return false;
+      }
+
+      try {
+        const opened = openTab();
+        if (opened) {
+          knownAbsent.delete(input.threadId);
+          addBoundedEntry(autoOpened, key, maxEntries);
+          return true;
+        }
+      } catch {
+        // Leave knownAbsent intact when the calling surface has no side panel.
+      }
+      return false;
+    },
+  };
+}

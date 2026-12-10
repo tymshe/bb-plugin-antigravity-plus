@@ -580,3 +580,117 @@ test('a late-resolving usage fetch after dispose does not repopulate the cache',
   await inflight;
   assert.equal(source.cachedResourceCount(), 0);
 });
+
+test('retries once when generation or auth stamp changes mid-fetch and bounds retry under continuous churn', async () => {
+  const makeUsage = (usedPercent) => ({
+    'antigravity-plus': {
+      status: 'ok',
+      accountEmail: null,
+      planLabel: null,
+      windows: [{ label: 'Gemini 5h', usedPercent, resetsAt: '2026-12-01T00:00:00.000Z', kind: 'custom', model: null }],
+    },
+  });
+
+  // 1. Mid-fetch clearCache(hostId) -> original caller gets fresh post-reload observation and cache stores it.
+  {
+    let handlers;
+    let calls = 0;
+    let firstStarted;
+    const firstFetchRunning = new Promise(resolve => { firstStarted = resolve; });
+    let releaseFirst;
+    const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+    const bb = {
+      pluginId: 'antigravity-plus',
+      rpc: { register(_contract, registered) { handlers = registered; } },
+      sdk: {
+        hosts: {
+          list: async () => [{ id: 'host_1', name: 'Mac', status: 'connected' }],
+          get: async () => ({ id: 'host_1', name: 'Mac', status: 'connected' }),
+        },
+        providers: {
+          list: async () => [{ id: 'antigravity-plus', pluginId: 'antigravity-plus', displayName: 'Antigravity Provider +' }],
+        },
+        system: {
+          usageLimits: async () => {
+            calls += 1;
+            if (calls === 1) {
+              firstStarted();
+              return firstPending;
+            }
+            return makeUsage(7);
+          },
+        },
+      },
+    };
+    const source = registerAntigravityUsageSource(bb);
+    const resourceId = JSON.stringify(['host_1', 'antigravity-plus']);
+    const pending = handlers['provider-usage.v1.getResource']({ resourceId, refresh: true });
+    await firstFetchRunning;
+    source.clearCache('host_1');
+    releaseFirst(makeUsage(91));
+    const observed = await pending;
+    assert.equal(observed.usage.windows[0].usedPercent, 7);
+    assert.equal(calls, 2);
+    assert.equal(source.cachedResourceCount(), 1);
+  }
+
+  // 2. Mid-fetch auth stamp change -> single caller gets fresh account usage; continuous churn stops after 1 retry.
+  {
+    let handlers;
+    let stamp = 'stamp-1';
+    let calls = 0;
+    let firstStarted;
+    const firstFetchRunning = new Promise(resolve => { firstStarted = resolve; });
+    let releaseFirst;
+    const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+    let churn = false;
+    const bb = {
+      pluginId: 'antigravity-plus',
+      rpc: { register(_contract, registered) { handlers = registered; } },
+      sdk: {
+        hosts: {
+          list: async () => [{ id: 'host_1', name: 'Mac', status: 'connected' }],
+          get: async () => ({ id: 'host_1', name: 'Mac', status: 'connected' }),
+        },
+        providers: {
+          list: async () => [{ id: 'antigravity-plus', pluginId: 'antigravity-plus', displayName: 'Antigravity Provider +' }],
+        },
+        system: {
+          usageLimits: async () => {
+            calls += 1;
+            if (calls === 1) {
+              firstStarted();
+              return firstPending;
+            }
+            if (churn) {
+              stamp = `stamp-churn-${calls}`;
+              return makeUsage(50 + calls);
+            }
+            return makeUsage(15);
+          },
+        },
+      },
+    };
+    const source = registerAntigravityUsageSource(bb, {
+      readHostAuthStamp: async () => stamp,
+    });
+    const resourceId = JSON.stringify(['host_1', 'antigravity-plus']);
+    const pending = handlers['provider-usage.v1.getResource']({ resourceId, refresh: false });
+    await firstFetchRunning;
+    stamp = 'stamp-2';
+    releaseFirst(makeUsage(82));
+    const fresh = await pending;
+    assert.equal(fresh.usage.windows[0].usedPercent, 15);
+    assert.equal(calls, 2);
+    assert.equal(source.cachedResourceCount(), 1);
+
+    // Continuous churn on every fetch must stop after 1 bounded retry (2 fetches) and never poison cache.
+    source.clearCache('host_1');
+    churn = true;
+    const beforeChurnCalls = calls;
+    const churnResult = await handlers['provider-usage.v1.getResource']({ resourceId, refresh: true });
+    assert.equal(calls - beforeChurnCalls, 2);
+    assert.equal(churnResult.usage.windows[0].usedPercent, 50 + calls);
+    assert.equal(source.cachedResourceCount(), 0);
+  }
+});
