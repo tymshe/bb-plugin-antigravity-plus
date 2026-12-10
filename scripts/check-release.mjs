@@ -608,11 +608,18 @@ for (const mod of appModules) {
     fail(`Browser-reachable module ${mod} violates browser boundary (matched ${forbidden[0]})`);
   }
 }
+const appSource = stripComments(readUtf8("app.tsx"));
+if (!/import\s+\w+\s+from\s+["']\.\/package\.json["']/.test(appSource) || !appSource.includes("packageJson.version")) {
+  fail("app.tsx must derive its displayed version from ./package.json (packageJson.version) instead of hardcoding");
+}
 const builtAppPath = join(ROOT, "dist/app.js");
 if (existsSync(builtAppPath)) {
   const builtApp = readFileSync(builtAppPath, "utf8");
   if (/["']node:[a-z0-9_/-]+["']/.test(builtApp) || builtApp.includes("registerBuiltinProviderCoexistence")) {
     fail("Built dist/app.js leaked Node built-in references or server-only coexistence registration");
+  }
+  if (!builtApp.includes(`version:"${pkg.version}"`) && !builtApp.includes(`"${pkg.version}"`)) {
+    fail(`Built dist/app.js does not contain package.json version "${pkg.version}"`);
   }
 }
 // Host RPC contract fitness check: every method declared in hostContract must be implemented by host.ts.

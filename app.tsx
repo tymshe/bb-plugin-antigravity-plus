@@ -9,6 +9,7 @@ import {
   experimental_useRpcQuery,
   experimental_useSidebarThreads,
   experimental_useTabVisible,
+  useBbNavigate,
   useRpc,
   useSettings,
   type ExperimentalPanelController,
@@ -66,6 +67,7 @@ import {
   ANTIGRAVITY_PROVIDER_ID,
   createThreadErrorRowStatusController,
 } from "./thread-error-status.ts";
+import packageJson from "./package.json" with { type: "json" };
 
 const ImageLightbox = experimental_ImageLightbox;
 
@@ -2710,6 +2712,64 @@ function BuiltinProviderSettingsSection() {
   );
 }
 
+const REPO_URL = "https://github.com/tymshe/bb-plugin-antigravity-plus";
+const REPO_ISSUES_URL = `${REPO_URL}/issues`;
+const PLUGIN_VERSION = packageJson.version;
+
+function ProjectLinksSettingsSection() {
+  const navigate = useBbNavigate();
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/[0.04] px-3 py-2.5 text-xs dark:border-amber-400/25 dark:bg-amber-400/[0.05]">
+        <div className="min-w-0 space-y-0.5">
+          <div className="text-foreground/90">
+            Finding <strong className="font-bold text-foreground">Antigravity Provider +</strong> useful?
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            A star on GitHub helps others find it, or let us know if something breaks.
+          </p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            title={REPO_ISSUES_URL}
+            onClick={() => navigate.openUrl(REPO_ISSUES_URL)}
+            className="cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            Report issue
+          </button>
+          <button
+            type="button"
+            title={REPO_URL}
+            onClick={() => navigate.openUrl(REPO_URL)}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-amber-500/35 bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-amber-500/10 dark:border-amber-400/30 dark:hover:bg-amber-400/10"
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className="text-amber-500 dark:text-amber-400"
+            >
+              <path d="M8 1.6l1.95 3.95 4.36.63-3.16 3.08.75 4.34L8 11.55l-3.9 2.05.75-4.34L1.69 6.18l4.36-.63L8 1.6z" />
+            </svg>
+            <span>Star on GitHub</span>
+          </button>
+        </div>
+      </div>
+      <div className="px-0.5 text-[11px] tabular-nums text-muted-foreground/75">
+        Version {PLUGIN_VERSION}
+      </div>
+    </div>
+  );
+}
+
 function AntigravityErrorStatusOverlay() {
   const sidebar = experimental_useSidebarThreads();
 
@@ -2760,6 +2820,11 @@ export default definePluginApp((app) => {
     description:
       "Control whether BB's built-in Antigravity provider stays visible alongside Antigravity Provider +.",
     component: BuiltinProviderSettingsSection,
+  });
+
+  app.slots.settingsSection?.({
+    id: "project-links",
+    component: ProjectLinksSettingsSection,
   });
 
   app.slots.experimental_tab({
