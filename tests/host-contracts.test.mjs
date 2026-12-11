@@ -411,7 +411,7 @@ console.log(args[0] === '--version' ? 'agy 1.5.20' : 'not signed in');
     assert.deepEqual(plan.command.args, ['update']);
   });
   const probes = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(probes.map(probe => probe.args[0]), ['--version', '-p', '--version', '--version']);
+  assert.deepEqual(probes.map(probe => probe.args[0]), ['--version', 'usage', '--version', '--version']);
   assert.ok(probes.every(probe => probe.electron === null));
 });
 

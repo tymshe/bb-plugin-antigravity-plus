@@ -287,6 +287,45 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   assert.equal(okProbe.usage.status, 'ok');
   assert.equal(probeCalls.length, 1);
   assert.deepEqual(probeCalls[0].args, [
+    '--gemini_dir',
+    '/profiles/acct/.gemini',
+    '--app_data_dir',
+    'antigravity-cli',
+    'usage',
+    '--json',
+  ]);
+  assert.equal(probeCalls[0].opts?.windowsHide, true);
+  assert.equal(probeCalls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
+
+  // Older CLIs without the `usage` subcommand fall back to `-p /usage --output-format json` with windowsHide: true.
+  const fallbackCalls = [];
+  const fallbackProbe = await readAntigravityProviderUsage({
+    cwd: '/work',
+    env: {
+      PATH: '/usr/bin',
+      BB_ANTIGRAVITY_GEMINI_DIR: '/profiles/acct/.gemini',
+      BB_ANTIGRAVITY_APP_DATA_DIR: 'antigravity-cli',
+    },
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async (file, args, opts) => {
+      fallbackCalls.push({ file, args, opts });
+      if (args.includes('usage')) {
+        throw Object.assign(new Error('exit 2'), { stderr: 'Error: unexpected argument "usage".\n' });
+      }
+      return { stdout: SAMPLE_USAGE_JSON, stderr: '' };
+    },
+  });
+  assert.equal(fallbackProbe.usage.status, 'ok');
+  assert.equal(fallbackCalls.length, 2);
+  assert.deepEqual(fallbackCalls[0].args, [
+    '--gemini_dir',
+    '/profiles/acct/.gemini',
+    '--app_data_dir',
+    'antigravity-cli',
+    'usage',
+    '--json',
+  ]);
+  assert.deepEqual(fallbackCalls[1].args, [
     '-p',
     '/usage',
     '--output-format',
@@ -296,8 +335,23 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
     '--app_data_dir',
     'antigravity-cli',
   ]);
-  assert.equal(probeCalls[0].opts?.windowsHide, true);
-  assert.equal(probeCalls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(fallbackCalls[0].opts?.windowsHide, true);
+  assert.equal(fallbackCalls[1].opts?.windowsHide, true);
+
+  // Structured `agy usage --json` sign-in error maps to unauthenticated without invoking `-p /usage`.
+  const signInCalls = [];
+  const structuredUnauth = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async (_file, args) => {
+      signInCalls.push(args);
+      throw Object.assign(new Error('exit 1'), {
+        stdout: '',
+        stderr: 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n',
+      });
+    },
+  });
+  assert.deepEqual(structuredUnauth, { supported: true, usage: { status: 'unauthenticated' } });
+  assert.equal(signInCalls.length, 1);
 
   const unauth = await readAntigravityProviderUsage({
     resolveCommand: () => '/usr/bin/agy',
@@ -352,6 +406,7 @@ test('reports regional eligibility failures from agy -p /usage explicitly', asyn
   const parsedThrown = providerUsageResultSchema.parse(thrown);
   assert.equal(parsedThrown.usage.status, 'error');
   assert.match(parsedThrown.usage.message, /ineligible in this region/i);
+  assert.match(parsedThrown.usage.message, /Google Antigravity FAQ/i);
   assert.match(parsedThrown.usage.message, /ACP threads may still work/i);
 
   const zeroExitJson = await readAntigravityProviderUsage({
@@ -381,6 +436,7 @@ test('reports regional eligibility failures from agy -p /usage explicitly', asyn
 
 test('recognizes authentication failures in usage output', () => {
   assert.equal(normalizeAntigravityUsageOutput('Not signed in').usage.status, 'unauthenticated');
+  assert.equal(normalizeAntigravityUsageOutput('Please sign in to view account usage.').usage.status, 'unauthenticated');
   assert.equal(normalizeAntigravityUsageOutput(JSON.stringify({ status: 'ERROR', error: 'token expired' })).usage.status, 'expired');
 });
 

@@ -193,6 +193,7 @@ function isUnauthenticatedFailure(text: string): boolean {
   const lower = text.toLowerCase();
   return (
     lower.includes("not signed in") ||
+    lower.includes("please sign in to view account usage") ||
     lower.includes("authentication required") ||
     lower.includes("login") && lower.includes("required") ||
     lower.includes("unauthenticated")
@@ -240,11 +241,17 @@ function ineligibleQuotaResult(): ProviderUsageResult {
     supported: true,
     usage: {
       status: "error",
-      message: "Antigravity CLI print mode rejected this account as ineligible in this region, so usage could not be read. ACP threads may still work.",
+      message: "Antigravity CLI rejected this account as ineligible in this region, so usage could not be read. See the supported locations in the Google Antigravity FAQ. ACP threads may still work.",
       planLabel: null,
       accountEmail: null,
     },
   };
+}
+
+function isUnsupportedUsageSubcommandError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
+  return /\b(?:unexpected argument|unknown command)\s+"usage"/i.test(stderr);
 }
 
 export async function readAntigravityProviderUsage(options?: {
@@ -265,18 +272,38 @@ export async function readAntigravityProviderUsage(options?: {
     if (!resolvedCommand) {
       return { supported: true, usage: { status: "not_installed" } };
     }
-    const usageArgs = ["-p", "/usage", "--output-format", "json", ...resolveAntigravityProfileArgs(env)];
-    const { stdout, stderr } = await execFile(
-      resolvedCommand,
-      usageArgs,
-      {
-        cwd,
-        env,
-        timeout: USAGE_TIMEOUT_MS,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      },
-    );
+    const profileArgs = resolveAntigravityProfileArgs(env);
+    // Global profile flags must precede the `usage` subcommand; `agy usage --json --gemini_dir` exits 2.
+    const structuredUsageArgs = [...profileArgs, "usage", "--json"];
+    const legacyUsageArgs = ["-p", "/usage", "--output-format", "json", ...profileArgs];
+    let stdout: string;
+    let stderr: string;
+    try {
+      ({ stdout, stderr } = await execFile(
+        resolvedCommand,
+        structuredUsageArgs,
+        {
+          cwd,
+          env,
+          timeout: USAGE_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+        },
+      ));
+    } catch (error) {
+      if (!isUnsupportedUsageSubcommandError(error)) throw error;
+      ({ stdout, stderr } = await execFile(
+        resolvedCommand,
+        legacyUsageArgs,
+        {
+          cwd,
+          env,
+          timeout: USAGE_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+        },
+      ));
+    }
     const combined = `${stdout}\n${stderr}`;
     const normalized = normalizeAntigravityUsageOutput(stdout);
     const usage = normalized.usage as { status: string };

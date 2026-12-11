@@ -50,7 +50,7 @@ function hasProfileFlag(args: readonly unknown[], names: readonly string[]): boo
 
 export function resolveAntigravityProfileArgs(env: Record<string, unknown>, args: readonly unknown[] = []): string[] {
   const extraArgs: string[] = [];
-  // Emit underscore flags: `agy acp` accepts both forms, while root `agy -p /usage` only accepts underscores.
+  // Emit underscore flags: `agy acp` accepts both forms, while root `agy usage` and `-p /usage` only accept underscores.
   const geminiDir = nonEmptyProfileEnv(env[BB_ANTIGRAVITY_GEMINI_DIR_ENV]);
   if (geminiDir !== null && !hasProfileFlag(args, ["--gemini-dir", "--gemini_dir"])) {
     extraArgs.push("--gemini_dir", geminiDir);
