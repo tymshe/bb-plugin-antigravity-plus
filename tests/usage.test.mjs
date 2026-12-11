@@ -125,11 +125,11 @@ test('normalizes Antigravity per-model quota groups into BB usage windows', () =
 
 test('reorders ungrouped 5h and 7d quotas within their visible slots', () => {
   const buckets = [
-    { name: 'Monthly limit', window: 'monthly' },
-    { name: 'Weekly limit' },
-    { name: 'Daily limit', window: 'daily' },
-    { name: 'Five hour limit' },
-    { name: 'Annual limit', window: 'yearly' },
+    { name: 'Monthly limit', window: 'monthly', remaining_fraction: 0.5 },
+    { name: 'Weekly limit', remaining_fraction: 0.5 },
+    { name: 'Daily limit', window: 'daily', remaining_fraction: 0.5 },
+    { name: 'Five hour limit', remaining_fraction: 0.5 },
+    { name: 'Annual limit', window: 'yearly', remaining_fraction: 0.5 },
   ];
   const labels = (buckets) => {
     const input = JSON.stringify({ command: { name: 'usage', data: { buckets } } });
@@ -147,7 +147,7 @@ test('formats bucket window labels concisely', () => {
   assert.equal(formatBucketWindowLabel(null, { name: 'Daily Limit', window: 'daily' }), '1d');
 });
 
-test('skips disabled buckets and treats omitted remaining_fraction on active buckets as 100% used', () => {
+test('skips disabled and missing-data buckets while keeping exhausted buckets with reset_time at 100% used', () => {
   const json = JSON.stringify({
     status: 'SUCCESS',
     command: {
@@ -162,6 +162,11 @@ test('skips disabled buckets and treats omitted remaining_fraction on active buc
                 name: 'Weekly Limit Remaining',
                 window: 'weekly',
                 reset_time: '2026-11-11T22:11:24Z',
+              },
+              {
+                id: '3p-missing',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
               },
               {
                 id: '3p-5h',

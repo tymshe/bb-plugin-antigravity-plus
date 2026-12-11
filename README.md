@@ -26,9 +26,9 @@
 
 ---
 
-BB `0.52+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, `low` through `xhigh` reasoning, basic `agy 1.5.22+` quotas, and native `agy 1.5.23+` tip forking, then leaves out the workflow you rely on every day. Per-step token and cache counts, automatic quota and 5xx retries, Auto mode, `/plan`, live checklists, `max` reasoning, question cards, account-switch reload, and lazy `bb-bridge` approvals are missing, instructions stop refreshing after reloads, and `/swarm` prints a dead `alt+s` terminal hint.
+As of BB `0.52` and `agy 1.5.29`, BB's built-in Antigravity ACP provider includes basic chat, manual `/compact`, `low` through `xhigh` reasoning, basic quotas, and native tip forking, then leaves out the workflow you rely on every day. Per-step token and cache counts, automatic quota and 5xx retries, Auto mode, `/plan`, live checklists, `max` reasoning, question cards, account-switch reload, and lazy `bb-bridge` approvals are missing, instructions stop refreshing after reloads, and `/swarm` prints a dead `alt+s` terminal hint.
 
-**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.28`, BB Desktop `0.52.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
+**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.29`, BB Desktop `0.52.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
 ## Quick install
 
@@ -73,7 +73,9 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 ## Why use this instead of BB's built-in ACP
 
-| Capability | Built-in ACP (`0.52+`) | Antigravity Provider + |
+_Comparison up to date as of BB `0.52.0` and Antigravity CLI `1.5.29`._
+
+| Capability | Built-in ACP (BB `0.52`) | Antigravity Provider + |
 | :--- | :--- | :--- |
 | **Chat, skills, and workspace `.mcp.json`** | ✅ Streaming, host model cache, `.mcp.json`, user/workspace/plugin skills | ✅ Same, plus `.gemini/antigravity-cli/skills` and custom profile paths |
 | **Per-model reasoning** | ✅ `low` through `xhigh` | ✅ Full per-model ladder including `max` where supported |

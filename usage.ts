@@ -89,8 +89,12 @@ function formatWindowSuffix(bucket: AgyBucket): string {
 }
 
 function orderedUsageBuckets(buckets: AgyBucket[]): AgyBucket[] {
+  // agy 1.5.28+ omits both remaining_fraction and remaining_amount when a bucket's data is
+  // unavailable; require a valid reset_time before treating omitted remaining_fraction as 100% used.
   const visible = buckets.filter(bucket =>
-    !bucket.disabled && (bucket.remaining_fraction !== undefined || bucket.remaining_amount === undefined)
+    !bucket.disabled &&
+    (bucket.remaining_fraction !== undefined ||
+      (bucket.remaining_amount === undefined && normalizeResetIso(bucket.reset_time) !== null))
   );
   const slots: number[] = [];
   const fiveHour: AgyBucket[] = [];
