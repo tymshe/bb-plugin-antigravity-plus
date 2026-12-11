@@ -264,7 +264,7 @@ test('profile-bindings fails closed on oversized files and POSIX FIFOs without b
   const { stateDir } = setup(t);
   mkdirSync(stateDir, { recursive: true });
   const oversizedPath = join(stateDir, 'oversized-bindings.json');
-  writeFileSync(oversizedPath, `${' '.repeat(1024 * 1024 + 64)}{"version":1,"bindings":[]}`);
+  writeFileSync(oversizedPath, `{"version":1,"bindings":[]}${' '.repeat(4 * 1024 * 1024 + 64)}`);
   const oversized = createProfileBindings(oversizedPath);
   const startReq = {
     jsonrpc: '2.0',
@@ -274,6 +274,20 @@ test('profile-bindings fails closed on oversized files and POSIX FIFOs without b
   };
   assert.match(oversized.handleRequest(startReq)?.message ?? '', /Could not read or save/);
   oversized.dispose();
+
+  const nearCapPath = join(stateDir, 'near-cap-bindings.json');
+  const nearCapPayload = `${JSON.stringify({
+    version: 1,
+    bindings: [{ threadId: 'thr-existing', profileHash: 'a'.repeat(64), appDataDir: '/tmp/a', sessionIds: ['s'.repeat(4 * 1024 * 1024 - 220)] }],
+  })}\n`;
+  writeFileSync(nearCapPath, nearCapPayload);
+  const nearCap = createProfileBindings(nearCapPath);
+  assert.equal(nearCap.handleRequest(startReq), undefined);
+  const reply = { jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-overflow' } };
+  assert.equal(nearCap.processStdoutMessage(reply), true);
+  assert.match(reply.error?.message ?? '', /Could not read or save/);
+  assert.equal(readFileSync(nearCapPath, 'utf8'), nearCapPayload, 'write cap must preserve existing readable file instead of writing an unreadable > 4 MiB file');
+  nearCap.dispose();
 
   if (process.platform !== 'win32') {
     const fifoPath = join(stateDir, 'fifo-bindings.json');

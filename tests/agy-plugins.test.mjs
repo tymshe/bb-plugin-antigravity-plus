@@ -253,7 +253,7 @@ test('oversized workspace manifests and POSIX FIFOs are skipped without OOM or b
   mkdirSync(join(cwd, '.git'), { recursive: true });
 
   const hugeDir = join(cwd, '.agents', 'plugins', 'huge');
-  write(join(hugeDir, 'plugin.json'), `{"name":"huge","pad":"${'x'.repeat(1024 * 1024 + 64)}"}`);
+  write(join(hugeDir, 'plugin.json'), `{"name":"huge"}${' '.repeat(1024 * 1024 + 64)}`);
   skill(join(hugeDir, 'skills', 'never'));
 
   const okDir = plugin(join(cwd, '.agents', 'plugins', 'ok'));

@@ -143,7 +143,7 @@ test('persists instructions per session and refuses unsafe session ids as file n
     assert.equal(store.get('failed-rename'), 'in memory');
     assert.deepEqual(readdirSync(dir).sort(), ['abc-123.json', 'failed-rename.json']);
 
-    writeFileSync(join(dir, 'oversized-id.json'), JSON.stringify({ version: 1, instructions: 'x'.repeat(4 * 1024 * 1024 + 64) }));
+    writeFileSync(join(dir, 'oversized-id.json'), `{"version":1,"instructions":"ok"}${' '.repeat(4 * 1024 * 1024 + 64)}`);
     assert.equal(createInstructionStore(dir).get('oversized-id'), undefined, 'oversized instruction file must fail closed');
     if (process.platform !== 'win32') {
       execFileSync('mkfifo', [join(dir, 'fifo-id.json')]);

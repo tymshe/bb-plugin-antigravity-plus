@@ -598,14 +598,12 @@ const hostThreadCollections = [
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
+  clearPendingPolicyCommitsForThread(threadId);
 }
 const hostThreadState: ThreadLifecycle = {
   onThreadStop: clearHostThread,
   onThreadDiscard: clearHostThread,
-  onSessionEnded(threadId: string) {
-    clearHostThread(threadId);
-    clearPendingPolicyCommitsForThread(threadId);
-  },
+  onSessionEnded: clearHostThread,
   dispose() {
     for (const collection of hostThreadCollections) collection.clear();
     pendingPolicyCommitsByThread.clear();
@@ -733,13 +731,10 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
 }
 
 function snapshotThreadPolicy(threadId: string) {
-  const escapes = sandboxEscapeByThread.get(threadId);
   return {
     threadId,
     hadCommandDescriptions: commandDescriptionsThreads.has(threadId),
     commandDescriptions: commandDescriptionsThreads.get(threadId),
-    hadSandboxEscapes: escapes !== undefined,
-    sandboxEscapes: escapes ? [...escapes] : undefined,
     hadCwd: threadCwds.has(threadId),
     cwd: threadCwds.get(threadId),
     hadNativeAutoOffered: nativeAutoOffered.has(threadId),
@@ -754,13 +749,6 @@ function restoreThreadPolicy(snapshot: ReturnType<typeof snapshotThreadPolicy>):
     commandDescriptionsThreads.set(threadId, snapshot.commandDescriptions);
   } else {
     commandDescriptionsThreads.delete(threadId);
-  }
-  if (snapshot.hadSandboxEscapes && snapshot.sandboxEscapes !== undefined) {
-    const restored = new BoundedSet<string>(MAX_TRACKED_SANDBOX_ESCAPES);
-    for (const itemId of snapshot.sandboxEscapes) restored.add(itemId);
-    sandboxEscapeByThread.set(threadId, restored);
-  } else {
-    sandboxEscapeByThread.delete(threadId);
   }
   if (snapshot.hadCwd && snapshot.cwd !== undefined) threadCwds.set(threadId, snapshot.cwd);
   else threadCwds.delete(threadId);

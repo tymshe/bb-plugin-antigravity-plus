@@ -4,7 +4,7 @@ import { z } from "zod";
 import { resolveAntigravityLaunchProfile } from "./cli.ts";
 import { atomicWriteFile, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from "./runtime-primitives.ts";
 
-const MAX_PROFILE_BINDINGS_BYTES = 1024 * 1024;
+const MAX_PROFILE_BINDINGS_BYTES = 4 * 1024 * 1024;
 
 const MISMATCH = "The Antigravity profile changed for this session. Restore its original Gemini and app data directories before retrying.";
 const STATE_ERROR = "Could not read or save the Antigravity profile binding. Check the plugin state directory and retry.";
@@ -52,7 +52,12 @@ function readBindings(path: string): Binding[] {
 function updateBindings(path: string, update: (bindings: Binding[]) => boolean): void {
   withFileLock(`${path}.lock`, () => {
     const bindings = readBindings(path);
-    if (update(bindings)) atomicWriteFile(path, `${JSON.stringify({ version: 1, bindings })}\n`);
+    if (!update(bindings)) return;
+    const serialized = `${JSON.stringify({ version: 1, bindings })}\n`;
+    if (Buffer.byteLength(serialized, "utf8") > MAX_PROFILE_BINDINGS_BYTES) {
+      throw new Error("Antigravity profile bindings exceed size limit");
+    }
+    atomicWriteFile(path, serialized);
   });
 }
 

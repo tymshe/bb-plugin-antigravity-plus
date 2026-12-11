@@ -887,7 +887,7 @@ process.stdout.write(JSON.stringify({
   params: {
     threadId: 'thr-live',
     deltas: [
-      { kind: 'item.open', key: { providerItemId: 'cmd_esc_1' }, item: { type: 'command', command: 'curl example.com' }, presentation: { badge: 'Outside of sandbox' } },
+      { kind: 'item.open', key: { providerItemId: 'cmd_esc_1' }, item: { type: 'command', command: 'curl example.com' }, presentation: { badge: { label: 'Outside of sandbox' } } },
       { kind: 'item.close', key: { providerItemId: 'cmd_bg_1' }, status: 'completed', item: { type: 'command', command: 'sleep 30' }, resultText: 'Tool is running as a background task with task id: task-live-1', noTurnFallback: { raw: { params: { update: bgToolEvent } } } },
     ],
   },
@@ -895,6 +895,17 @@ process.stdout.write(JSON.stringify({
 assert.equal(existsSync(bindingsFile), true);
 assert.equal(existsSync(tasksFile), true);
 assert.ok(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'));
+
+const commandApproval = (id, itemId, command) => JSON.stringify({
+  jsonrpc: '2.0', id, method: 'interaction/request',
+  params: {
+    threadId: 'thr-live',
+    payload: {
+      kind: 'approval', reason: null, availableDecisions: ['allow_once', 'deny'],
+      subject: { kind: 'command', itemId, command, actions: [], cwd, sessionGrant: null },
+    },
+  },
+}) + '\\n';
 
 // 2. Rejected request-form thread/stop (-32602) must NOT emit interrupted close deltas or wipe any coordinator state.
 const emittedBeforeRejectedStop = emitted.length;
@@ -917,21 +928,43 @@ assert.ok(JSON.parse(readFileSync(bindingsFile, 'utf8')).bindings.some(b => b.th
 assert.ok(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'), 'rejected thread/discard must preserve persisted background task');
 
 // Verify live state survived both rejections:
-// (a) sandboxEscapeByThread still escalates cmd_esc_1 approval to the user (not auto-approved).
+// (a) Positive control: plain command auto-approves under auto-in-sandbox, while escaped cmd_esc_1 prompts BB.
+const sdkBeforePlain = sdkReceived.length;
+const emittedBeforePlain = emitted.length;
+process.stdout.write(commandApproval(909, 'cmd_plain_1', 'ls'));
+await Promise.resolve();
+assert.equal(sdkReceived.length, sdkBeforePlain + 1, 'plain command must auto-approve in auto-in-sandbox after rejected stop/discard');
+assert.equal(sdkReceived.at(-1).result?.decision, 'allow_once');
+assert.equal(emitted.length, emittedBeforePlain, 'auto-approved plain command must not prompt BB');
+
+const sdkBeforeEscape = sdkReceived.length;
 const emittedBeforeEscape = emitted.length;
+process.stdout.write(commandApproval(910, 'cmd_esc_1', 'curl example.com'));
+await Promise.resolve();
+assert.equal(sdkReceived.length, sdkBeforeEscape, 'escaped command must NOT be auto-approved');
+assert.equal(emitted.length, emittedBeforeEscape + 1, 'sandboxEscapeByThread must survive rejected stop/discard and prompt user');
+
+// (a2) A failed in-flight turn/start must NOT roll back a sandbox escape recorded from stdout deltas while it was in flight.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 40, method: 'turn/start',
+  params: { threadId: 'thr-live', providerThreadId: sessionUuid, clientRequestId: 'creq_23456789aa', input: [{ type: 'text', text: 'concurrent' }], options: baseOptions },
+}));
 process.stdout.write(JSON.stringify({
-  jsonrpc: '2.0', id: 910, method: 'interaction/request',
+  jsonrpc: '2.0', method: 'thread/delta',
   params: {
     threadId: 'thr-live',
-    payload: {
-      kind: 'approval',
-      availableDecisions: ['approve', 'deny'],
-      subject: { kind: 'command', command: 'curl example.com', itemKey: { providerItemId: 'cmd_esc_1' } },
-    },
+    deltas: [
+      { kind: 'item.open', key: { providerItemId: 'cmd_esc_inflight' }, item: { type: 'command', command: 'rm -rf /tmp/x' }, presentation: { badge: { label: 'Outside of sandbox' } } },
+    ],
   },
 }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 40, error: { code: -32000, message: 'A turn is already active' } }) + '\\n');
+const sdkBeforeInflightEsc = sdkReceived.length;
+const emittedBeforeInflightEsc = emitted.length;
+process.stdout.write(commandApproval(911, 'cmd_esc_inflight', 'rm -rf /tmp/x'));
 await Promise.resolve();
-assert.equal(emitted.length, emittedBeforeEscape + 1, 'sandboxEscapeByThread must survive rejected stop/discard and prompt user');
+assert.equal(sdkReceived.length, sdkBeforeInflightEsc, 'failed turn/start must NOT wipe in-flight sandboxEscapeByThread records');
+assert.equal(emitted.length, emittedBeforeInflightEsc + 1, 'in-flight sandbox escape must still prompt BB after failed turn/start');
 
 // (b) sessionInstructions still holds thr-live in liveThreads, so a new auth stamp triggers requireRestore on turn/start.
 writeFileSync(authStateFile, JSON.stringify({ state: 'v2-changed-stamp' }));
@@ -973,7 +1006,11 @@ assert.equal(
 );
 process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 6, error: { code: -32000, message: 'no session' } }) + '\\n');
 
-// 5. Accepted thread/discard MUST emit interrupted background-task deltas BEFORE the reply and clean up profile-bindings.json.
+// 5. Accepted thread/discard MUST emit interrupted background-task deltas BEFORE the reply, clear pending policy commits, and clean up profile-bindings.json.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 70, method: 'turn/start',
+  params: { threadId: 'thr-live', providerThreadId: sessionUuid, clientRequestId: 'creq_23456789ad', input: [{ type: 'text', text: 'late' }], options: baseOptions },
+}));
 const emittedBeforeDiscard = emitted.length;
 bridge.handleLine(JSON.stringify({
   jsonrpc: '2.0', id: 7, method: 'thread/discard',
@@ -987,6 +1024,15 @@ assert.equal(afterDiscard[0].params.deltas[0].status, 'interrupted');
 assert.equal(afterDiscard[1].id, 7);
 assert.equal(JSON.parse(readFileSync(bindingsFile, 'utf8')).bindings.some(b => b.threadId === 'thr-live'), false, 'accepted thread/discard must remove profile-bindings.json entry');
 assert.equal(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'), false, 'accepted thread/discard must remove persisted task');
+
+// A late failed turn/start after accepted discard must NOT resurrect thr-live's cleared policy.
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 70, error: { code: -32000, message: 'discarded' } }) + '\\n');
+const sdkAfterLateFail = sdkReceived.length;
+const emittedAfterLateFail = emitted.length;
+process.stdout.write(commandApproval(912, 'cmd_after_discard', 'ls'));
+await Promise.resolve();
+assert.equal(sdkReceived.length, sdkAfterLateFail, 'late failed turn/start after accepted discard must not resurrect auto-approve policy');
+assert.equal(emitted.length, emittedAfterLateFail + 1, 'cleared thread must forward approval to BB');
 
 sdkBridge.handleLine = origForward;
 origWrite('OK\\n');

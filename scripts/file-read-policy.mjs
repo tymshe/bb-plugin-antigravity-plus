@@ -6,6 +6,7 @@ const FORBIDDEN_FS_READ_EXPORTS = new Set([
   "readFile",
   "openSync",
   "createReadStream",
+  "openAsBlob",
 ]);
 const FORBIDDEN_FS_IMPORT_ONLY_EXPORTS = new Set(["open"]);
 
@@ -94,16 +95,17 @@ export function findFileReadPolicyViolations(file, source) {
   const tokens = tokenize(source);
   const violations = [];
   const fsNamespaces = new Set();
+  const requireFns = new Set(["require"]);
   const forbiddenAliases = new Map();
 
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
     if (t.kind !== "ident") continue;
 
-    // Static imports from node:fs or node:fs/promises
-    if (t.value === "import") {
+    // Static imports and re-exports from node:fs or node:fs/promises
+    if (t.value === "import" || t.value === "export") {
       // Dynamic import("node:fs") or import("node:fs/promises")
-      if (tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(") {
+      if (t.value === "import" && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(") {
         const spec = readStringLiteral(tokens[i + 2], tokens[i + 3]);
         if (spec && FS_SPECIFIERS.has(spec)) {
           violations.push(`${file}:${t.line} dynamically imports "${spec}"; use runtime-primitives.ts for file reads`);
@@ -111,8 +113,11 @@ export function findFileReadPolicyViolations(file, source) {
         continue;
       }
 
-      // Skip `import type ...`
+      // Skip `import type ...` / `export type ...` and non-re-export `export function/const/class/default ...`
       if (tokens[i + 1]?.kind === "ident" && tokens[i + 1].value === "type") continue;
+      if (t.value === "export" && !(tokens[i + 1]?.kind === "punct" && (tokens[i + 1].value === "{" || tokens[i + 1].value === "*"))) {
+        continue;
+      }
 
       let j = i + 1;
       const specIdx = (() => {
@@ -121,7 +126,7 @@ export function findFileReadPolicyViolations(file, source) {
           if (tokens[k].kind === "ident" && tokens[k].value === "from" && tokens[k + 1]?.kind === "string") {
             return k + 1;
           }
-          if (tokens[k].kind === "punct" && tokens[k].value === ";") return -1;
+          if (tokens[k].kind === "punct" && (tokens[k].value === ";" || tokens[k].value === "=")) return -1;
           k += 1;
         }
         return -1;
@@ -135,9 +140,15 @@ export function findFileReadPolicyViolations(file, source) {
 
       // Parse default, namespace, and named bindings before `from`
       const fromIdx = specIdx - 1;
+      const isExport = t.value === "export";
       while (j < fromIdx) {
         const cur = tokens[j];
         if (cur.kind === "punct" && cur.value === "*") {
+          if (isExport) {
+            violations.push(`${file}:${cur.line} re-exports "*" from "${spec}"; do not re-export raw fs primitives`);
+            j += 1;
+            continue;
+          }
           if (tokens[j + 1]?.kind === "ident" && tokens[j + 1].value === "as" && tokens[j + 2]?.kind === "ident") {
             fsNamespaces.add(tokens[j + 2].value);
             j += 3;
@@ -162,17 +173,23 @@ export function findFileReadPolicyViolations(file, source) {
               } else {
                 j += 1;
               }
-              if (isForbiddenFsExport(exported, allowed)) {
-                forbiddenAliases.set(local, exported);
+              if (exported === "promises") {
+                if (isExport) {
+                  violations.push(`${file}:${exportLine} re-exports "promises" from "${spec}"; do not re-export raw fs primitives`);
+                } else {
+                  fsNamespaces.add(local);
+                }
+              } else if (isForbiddenFsExport(exported, allowed)) {
+                if (!isExport) forbiddenAliases.set(local, exported);
                 violations.push(
-                  `${file}:${exportLine} imports raw "${exported}" from "${spec}"; use openRegularFileReadOnly or readBoundedRegularFile from runtime-primitives.ts`,
+                  `${file}:${exportLine} ${isExport ? "re-exports" : "imports"} raw "${exported}" from "${spec}"; use openRegularFileReadOnly or readBoundedRegularFile from runtime-primitives.ts`,
                 );
               }
               continue;
             }
             j += 1;
           }
-        } else if (cur.kind === "ident" && cur.value !== "as") {
+        } else if (!isExport && cur.kind === "ident" && cur.value !== "as") {
           // Default import `import fs from "node:fs"`
           fsNamespaces.add(cur.value);
         }
@@ -182,16 +199,31 @@ export function findFileReadPolicyViolations(file, source) {
       continue;
     }
 
-    // require("node:fs") / require("node:fs/promises")
-    if (t.value === "require" && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(") {
-      const spec = readStringLiteral(tokens[i + 2], tokens[i + 3]);
-      if (spec && FS_SPECIFIERS.has(spec)) {
-        violations.push(`${file}:${t.line} uses require("${spec}"); use runtime-primitives.ts for file reads`);
+    // Track `const req = createRequire(...)` and immediate `createRequire(...)("node:fs")`
+    if (t.value === "createRequire" && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(") {
+      if (tokens[i - 1]?.kind === "punct" && tokens[i - 1].value === "=" && tokens[i - 2]?.kind === "ident") {
+        requireFns.add(tokens[i - 2].value);
+      }
+      const closeIdx = findMatchingCloseParen(tokens, i + 1);
+      if (closeIdx > 0 && tokens[closeIdx + 1]?.kind === "punct" && tokens[closeIdx + 1].value === "(") {
+        const spec = readStringLiteral(tokens[closeIdx + 2], tokens[closeIdx + 3]);
+        if (spec && FS_SPECIFIERS.has(spec)) {
+          violations.push(`${file}:${t.line} uses createRequire()("${spec}"); use runtime-primitives.ts for file reads`);
+        }
       }
       continue;
     }
 
-    // Namespace member access: `fs.readFileSync(...)`, `fs?.openSync(...)`, `fs.promises.open(...)`, `fs["readFileSync"]`
+    // require("node:fs"), aliased createRequire("node:fs"), or process.getBuiltinModule("node:fs")
+    if ((requireFns.has(t.value) || t.value === "getBuiltinModule") && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "(") {
+      const spec = readStringLiteral(tokens[i + 2], tokens[i + 3]);
+      if (spec && FS_SPECIFIERS.has(spec)) {
+        violations.push(`${file}:${t.line} loads "${spec}" via ${t.value}(); use runtime-primitives.ts for file reads`);
+      }
+      continue;
+    }
+
+    // Namespace member access or destructuring: `fs.readFileSync`, `fs.promises.open`, `fs["readFileSync"]`, `const { readFileSync: r } = fs`
     if (fsNamespaces.has(t.value) && !isPropertyAccess(tokens, i)) {
       let memberIdx = i + 1;
       const stepMember = () => {
@@ -219,6 +251,33 @@ export function findFileReadPolicyViolations(file, source) {
         violations.push(
           `${file}:${member.line} accesses raw "${t.value}.${member.name}"; use openRegularFileReadOnly or readBoundedRegularFile from runtime-primitives.ts`,
         );
+        continue;
+      }
+      if (!member && tokens[i - 1]?.kind === "punct" && tokens[i - 1].value === "=" && tokens[i - 2]?.kind === "punct" && tokens[i - 2].value === "}") {
+        let depth = 0;
+        let openBrace = -1;
+        for (let b = i - 2; b >= 0; b -= 1) {
+          if (tokens[b].kind === "punct" && tokens[b].value === "}") depth += 1;
+          else if (tokens[b].kind === "punct" && tokens[b].value === "{") {
+            depth -= 1;
+            if (depth === 0) {
+              openBrace = b;
+              break;
+            }
+          }
+        }
+        if (openBrace >= 0) {
+          for (let b = openBrace + 1; b < i - 2; b += 1) {
+            const keyTok = tokens[b];
+            const prevTok = tokens[b - 1];
+            const isPropStart = prevTok?.kind === "punct" && (prevTok.value === "{" || prevTok.value === ",");
+            if (isPropStart && keyTok.kind === "ident" && isForbiddenFsExport(keyTok.value, allowed)) {
+              violations.push(
+                `${file}:${keyTok.line} destructures raw "${keyTok.value}" from "${t.value}"; use openRegularFileReadOnly or readBoundedRegularFile from runtime-primitives.ts`,
+              );
+            }
+          }
+        }
       }
       continue;
     }
