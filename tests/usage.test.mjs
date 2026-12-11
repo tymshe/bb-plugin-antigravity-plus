@@ -353,6 +353,29 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   assert.deepEqual(structuredUnauth, { supported: true, usage: { status: 'unauthenticated' } });
   assert.equal(signInCalls.length, 1);
 
+  // Unrelated argument errors and ENOENT must NOT trigger a fallback call to `-p /usage`.
+  let unrelatedCalls = 0;
+  const unrelatedErr = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      unrelatedCalls += 1;
+      throw Object.assign(new Error('exit 2'), { stderr: 'Error: unexpected argument "--bad".\n' });
+    },
+  });
+  assert.equal(unrelatedErr.usage.status, 'error');
+  assert.equal(unrelatedCalls, 1);
+
+  let enoentCalls = 0;
+  const enoentErr = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      enoentCalls += 1;
+      throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+    },
+  });
+  assert.deepEqual(enoentErr, { supported: true, usage: { status: 'not_installed' } });
+  assert.equal(enoentCalls, 1);
+
   const unauth = await readAntigravityProviderUsage({
     resolveCommand: () => '/usr/bin/agy',
     execFile: async () => {

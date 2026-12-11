@@ -1556,12 +1556,14 @@ test('call_mcp_tool unwraps deferred bb-bridge bb_call_tool and bb_search_tools 
     error: 'Record not found',
   });
 
-  // Malformed inner arguments, blank name, or non-bb-bridge server stay generic MCP cards.
-  for (const rawInput of [
-    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: 42 } },
-    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: '{bad' } },
-    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: '   ', arguments: {} } },
-    { ServerName: 'other-srv', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: {} } },
+  // Malformed inner arguments, blank name, or non-exact bb-bridge server stay generic MCP cards.
+  for (const [rawInput, expectedServer] of [
+    [{ ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: 42 } }, 'bb-bridge'],
+    [{ ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: '{bad' } }, 'bb-bridge'],
+    [{ ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: '   ', arguments: {} } }, 'bb-bridge'],
+    [{ ServerName: 'other-srv', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: {} } }, 'other-srv'],
+    [{ ServerName: 'bb-bridge_evil', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: {} } }, 'bb-bridge_evil'],
+    [{ ServerName: 'bb-bridge ', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: {} } }, 'bb-bridge'],
   ]) {
     const generic = classifyToolCall({
       toolCallId: 'bb_invalid',
@@ -1572,8 +1574,43 @@ test('call_mcp_tool unwraps deferred bb-bridge bb_call_tool and bb_search_tools 
     });
     const item = deltaItemShapeSchema.parse(generic.item);
     assert.equal(item.tool, 'bb_call_tool');
-    assert.equal(item.server, rawInput.ServerName);
+    assert.equal(item.server, expectedServer);
   }
+
+  // Overlong or multiline deferred tool names stay single-line and bounded in detail and presentation labels.
+  const messyDeferred = classifyToolCall({
+    toolCallId: 'bb_messy',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: `tool\nwith\t${'x'.repeat(200)}`, arguments: {} },
+    },
+  });
+  const messyPres = deltaPresentationSchema.parse(messyDeferred.presentation);
+  assert.ok(messyDeferred.detail.length <= 160);
+  assert.equal(/\r|\n/.test(messyDeferred.detail), false);
+  assert.equal(messyDeferred.detail.endsWith('...'), true);
+  assert.equal(messyPres.label.completed, `Ran ${messyDeferred.detail}`);
+  assert.equal(/\r|\n/.test(messyPres.label.completed), false);
+
+  // Repeated malformed data:image prefixes scrub in linear time without catastrophic regex backtracking.
+  const startedMs = performance.now();
+  const adversarial = classifyToolCall({
+    toolCallId: 'bb_perf',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'upload_note', arguments: { text: 'data:image/a;'.repeat(10_000) } },
+    },
+  });
+  assert.ok(performance.now() - startedMs < 250, 'image data URL scrubbing must run in linear time');
+  assert.equal(deltaItemShapeSchema.parse(adversarial.item).tool, 'upload_note');
 
   // bb_search_tools on bb-bridge renders with Search icon and Searching bb tools label.
   const searchCall = classifyToolCall({

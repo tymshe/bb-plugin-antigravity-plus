@@ -22,12 +22,21 @@ export type DialectPresentation = DeltaPresentation;
 const PRESENTATION_DETAIL_MAX_LENGTH = 280;
 const PRESENTATION_TITLE_MAX_LENGTH = 160;
 const MCP_TOOL_PAYLOAD_MAX_CHARS = 64 * 1024;
-const INLINE_IMAGE_DATA_URL_PATTERN = /data:image\/[a-z0-9.+-]+(?:;[^,]*)?;base64,[a-z0-9+/_=-]+/giu;
+const INLINE_IMAGE_DATA_URL_PATTERN =
+  /data:image\/[a-z0-9.+-]+(?:;[^,:;\s]{1,64}){0,4};base64,[a-z0-9+/_=-]+/giu;
 
 function truncatePresentationDetail(text: string): string {
   return text.length > PRESENTATION_DETAIL_MAX_LENGTH
     ? `${text.slice(0, PRESENTATION_DETAIL_MAX_LENGTH - 3)}...`
     : text;
+}
+
+function normalizePresentationTitle(raw: string | undefined): string | undefined {
+  const singleLine = raw?.replace(/\s+/g, " ").trim();
+  if (!singleLine) return undefined;
+  return singleLine.length > PRESENTATION_TITLE_MAX_LENGTH
+    ? `${singleLine.slice(0, PRESENTATION_TITLE_MAX_LENGTH - 3)}...`
+    : singleLine;
 }
 
 export type AcpDialectToolClassification =
@@ -368,7 +377,8 @@ function parseCallMcpToolInput(
     rawArgs = rawInput;
   }
 
-  if (server === "bb-bridge" && rawToolName === "bb_call_tool") {
+  const exactBbBridge = rawInput.ServerName === "bb-bridge";
+  if (exactBbBridge && rawInput.ToolName === "bb_call_tool") {
     const unwrapped = unwrapDeferredBbCall(rawArgs);
     if (unwrapped !== null) {
       const boundedArgs = boundMcpToolArgs(unwrapped.args);
@@ -380,7 +390,7 @@ function parseCallMcpToolInput(
     }
   }
 
-  if (server === "bb-bridge" && rawToolName === "bb_search_tools") {
+  if (exactBbBridge && rawInput.ToolName === "bb_search_tools") {
     const boundedArgs = boundMcpToolArgs(rawArgs ?? {});
     return {
       kind: "deferred_bb_search",
@@ -1545,12 +1555,13 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
       const error = failedText ? truncateToolText(scrubInlineImageDataUrls(failedText)) : undefined;
 
       switch (parsed.kind) {
-        case "deferred_bb_call":
+        case "deferred_bb_call": {
+          const displayTool = normalizePresentationTitle(parsed.tool) ?? parsed.tool;
           return {
             kind: "tool_use",
             tool: parsed.tool,
-            detail: parsed.tool,
-            presentation: experimental_toolPresentation(parsed.tool),
+            detail: displayTool,
+            presentation: experimental_toolPresentation(displayTool),
             item: {
               type: "tool",
               tool: parsed.tool,
@@ -1559,6 +1570,7 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
               ...(error !== undefined ? { error } : {}),
             },
           };
+        }
 
         case "deferred_bb_search":
           return {
@@ -1585,11 +1597,7 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
               : parsed.tool !== "call_mcp_tool"
                 ? parsed.tool
                 : parsed.server;
-          const singleLineTitle = rawCardTitle?.replace(/\s+/g, " ").trim();
-          const cardTitle =
-            singleLineTitle && singleLineTitle.length > PRESENTATION_TITLE_MAX_LENGTH
-              ? `${singleLineTitle.slice(0, PRESENTATION_TITLE_MAX_LENGTH - 3)}...`
-              : singleLineTitle || undefined;
+          const cardTitle = normalizePresentationTitle(rawCardTitle);
 
           const presentation: DialectPresentation = {
             label: { pending: "Calling MCP tool", completed: "Called MCP tool" },
