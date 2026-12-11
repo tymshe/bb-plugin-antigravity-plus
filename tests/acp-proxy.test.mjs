@@ -518,11 +518,30 @@ test('real host bridge matches SDK thread/start instructions byte-for-byte on th
   const dataDir = join(root, 'bridge-data');
   const recordFile = join(root, 'record.jsonl');
   const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const sampleDynamicTools = [
+    {
+      name: 'update_environment_directory',
+      description: 'Move thread to another directory.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+      alwaysListed: true,
+    },
+    {
+      name: 'thread_history_search',
+      description: 'Search compacted thread history.',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+    },
+    {
+      name: 'brain_show',
+      description: 'Open a vault record in BB.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+    },
+  ];
   const resumeReq = (threadId, providerThreadId, instructions) => {
     const base = sessionParams(root, threadId);
     return {
       ...base,
       providerThreadId,
+      dynamicTools: sampleDynamicTools,
       options: {
         ...base.options,
         envVars: { BB_THREAD_ID: threadId },
@@ -540,6 +559,7 @@ test('real host bridge matches SDK thread/start instructions byte-for-byte on th
     const startBase = sessionParams(root, 'thr_parity');
     const started = await call('thread/start', {
       ...startBase,
+      dynamicTools: sampleDynamicTools,
       options: { ...startBase.options, envVars: { BB_THREAD_ID: 'thr_parity' }, instructions: 'Router note v1.' },
     });
     const paritySessionId = started.result?.providerThreadId;
@@ -553,9 +573,18 @@ test('real host bridge matches SDK thread/start instructions byte-for-byte on th
     });
     assert.ok(startTurn.result, JSON.stringify(startTurn));
     await waitFor(m => m.method === 'thread/delta' && m.params?.threadId === 'thr_parity' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
-    const sdkStartResume = readRecorded().find(m => m.method === 'session/resume' && m.params?.sessionId === paritySessionId);
+    const recordedAfterStart = readRecorded();
+    const sessionNew = recordedAfterStart.find(m => m.method === 'session/new');
+    const bridgeServer = sessionNew?.params?.mcpServers?.find(s => s.name === 'bb-bridge');
+    assert.ok(
+      bridgeServer?.env?.some(e => e.name === 'BB_ACP_DYNAMIC_TOOLS_DEFERRED' && e.value === '1'),
+      'antigravityAcpDialect.deferBridgeTools must enable BB_ACP_DYNAMIC_TOOLS_DEFERRED=1 on bb-bridge',
+    );
+    const sdkStartResume = recordedAfterStart.find(m => m.method === 'session/resume' && m.params?.sessionId === paritySessionId);
     const sdkStartPrompt = sdkStartResume?.params?._meta?.antigravity?.systemPrompt?.append;
     assert.ok(sdkStartPrompt, 'SDK thread/start must produce a lifted systemPrompt.append');
+    assert.match(sdkStartPrompt, /bb_search_tools/);
+    assert.match(sdkStartPrompt, /bb tools available through bb_call_tool: thread_history_search, brain_show/);
     await call('thread/stop', { threadId: 'thr_parity', intent: 'release' });
 
     // 1. Pre-proxy session (no prior JSON file) receives the exact same instructions + skills as real SDK thread/start.

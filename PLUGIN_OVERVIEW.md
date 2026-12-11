@@ -1,4 +1,4 @@
-BB's built-in Antigravity ACP covers basic chat, `/compact`, and `low` through `xhigh` reasoning, then leaves gaps in daily BB work. You fly blind without quota meters or token counts, and turns stop on quota limits or 5xx errors instead of retrying. Instructions go stale after reloads. Auto, `/plan`, live checklists, question cards, and forking are missing. Running `/swarm` prints a dead `alt+s` hint.
+BB's built-in Antigravity ACP handles basic chat, `/compact`, and `low` through `xhigh` reasoning (plus basic `1.5.22+` quotas and `1.5.23+` forking in BB 0.52+), then leaves gaps in daily work. Token counts, quota/5xx retries, Auto, `/plan`, live checklists, `max` reasoning, and question cards are missing, instructions go stale on reload, and `/swarm` prints a dead `alt+s` hint.
 
 Antigravity Provider + closes those gaps on your existing `agy` login, with no extra API keys. It installs side by side under `antigravity-plus` without touching existing threads, lets you hide built-in Antigravity in Plugin Settings, and never reads your credentials or keychain.
 

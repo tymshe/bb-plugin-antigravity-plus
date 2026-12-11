@@ -1541,6 +1541,7 @@ function supportsAntigravitySystemPromptAppend(meta: unknown): boolean {
 // Dialect registration
 export const antigravityAcpDialect: AcpDialect = {
   id: ANTIGRAVITY_ACP_DIALECT_ID,
+  deferBridgeTools: true,
   toolIdentity: event => toolIdentity(event) ?? undefined,
   classifyToolCall(event) {
     const classified = classifyToolCall(event);

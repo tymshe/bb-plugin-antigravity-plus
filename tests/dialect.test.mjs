@@ -1404,3 +1404,7 @@ test('swarm_worker_result classifies into collapsed native tool cards with read 
   );
   assert.equal(CANONICAL_ANTIGRAVITY_TOOLS.has('swarm_worker_result'), true);
 });
+
+test('antigravityAcpDialect enables deferBridgeTools to stay within agy MCP tool budgets', () => {
+  assert.equal(antigravityAcpDialect.deferBridgeTools, true);
+});

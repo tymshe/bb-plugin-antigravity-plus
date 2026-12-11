@@ -100,7 +100,7 @@
     "smoke": "node --experimental-strip-types scripts/smoke.mjs"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.216",
+    "@get-bb/plugin-sdk": "0.6.255",
     "zod": "^4.3.6"
   },
   "devDependencies": {

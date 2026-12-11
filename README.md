@@ -26,9 +26,9 @@
 
 ---
 
-BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or automatic quota and 5xx retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
+BB `0.52+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, `low` through `xhigh` reasoning, basic `agy 1.5.22+` quotas, and native `agy 1.5.23+` tip forking, then leaves out the workflow you rely on every day. Per-step token and cache counts, automatic quota and 5xx retries, Auto mode, `/plan`, live checklists, `max` reasoning, question cards, account-switch reload, and lazy `bb-bridge` approvals are missing, instructions stop refreshing after reloads, and `/swarm` prints a dead `alt+s` terminal hint.
 
-**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.27`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
+**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.28`, BB Desktop `0.52.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
 ## Quick install
 
@@ -73,18 +73,18 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 ## Why use this instead of BB's built-in ACP
 
-| Capability | Built-in ACP (`0.51+`) | Antigravity Provider + |
+| Capability | Built-in ACP (`0.52+`) | Antigravity Provider + |
 | :--- | :--- | :--- |
 | **Chat, skills, and workspace `.mcp.json`** | ✅ Streaming, host model cache, `.mcp.json`, user/workspace/plugin skills | ✅ Same, plus `.gemini/antigravity-cli/skills` and custom profile paths |
 | **Per-model reasoning** | ✅ `low` through `xhigh` | ✅ Full per-model ladder including `max` where supported |
-| **5h and 7d quotas and token usage** | ❌ Not shown | ✅ BB Usage dashboard (5h above 7d) plus per-step input, prompt-cache, and output tokens |
+| **5h and 7d quotas and token usage** | ⚠️ Basic quotas (`agy 1.5.22+` only); no token/cache counts or login invalidation | ✅ BB Usage dashboard (5h above 7d, `agy 1.5.0+`, API-key/region diagnostics, auto-invalidated on login) plus per-step input, prompt-cache, and output tokens |
 | **Automatic quota and 5xx retries** | ❌ Turns stop on quota limits or 5xx errors | ✅ Auto-resumes after quota resets and retries transient 5xx outages via Provider Retry |
 | **Auto mode, `/plan`, and `ask_question`** | ❌ Accept edits and Full only | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
 | **Live checklists and plan cards** | ❌ Raw JSON `update_steps` tool cards | ✅ Native collapsible checklist above the composer and readable plan-mode cards |
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** branching tree (models, reasoning, live activity, wave timing, **Tasks** / **Feed**, screenshots), composer pill, and noise-filtered coordinator timeline |
-| **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
+| **Thread forking** | ⚠️ Native `session/fork` on `agy 1.5.23+` only | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback on earlier CLIs) |
 | **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
-| **BB `bb-bridge` tools** | ⚠️ Prompts on `bb-bridge` calls in Accept edits and on `agy 1.5.26+` lazy `call_mcp_tool` calls | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (eager and `agy 1.5.26+` lazy `call_mcp_tool`) |
+| **BB `bb-bridge` tools** | ⚠️ Deferred tool search and eager approval; still prompts on `agy 1.5.26+` lazy `call_mcp_tool` | ✅ Deferred tool search (`bb_search_tools` / `bb_call_tool`) plus auto-approval for eager and `agy 1.5.26+` lazy `call_mcp_tool` in every mode |
 | **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
 | **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no failure check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Command cards and safety** | ⚠️ Generic ACP cards, no sandbox-escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only approval, `--sandbox` toggle |

@@ -199,15 +199,53 @@ function buildSkillsInstructions(skillRoots: readonly ConfiguredSkillRoot[] | un
   ].join("\n");
 }
 
-/** Combines base BB instructions with the configured skills catalog. */
+const DIRECT_BRIDGE_TOOL_BUDGET_BYTES = 16_000;
+const BRIDGE_SEARCH_TOOL_NAME = "bb_search_tools";
+const BRIDGE_CALL_TOOL_NAME = "bb_call_tool";
+
+function buildDeferredToolInstructions(dynamicTools: unknown): string | undefined {
+  if (!Array.isArray(dynamicTools) || dynamicTools.length === 0) return undefined;
+  const deferredNames: string[] = [];
+  let usedBytes = 0;
+  for (const entry of dynamicTools) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const tool = entry as Record<string, unknown>;
+    if (typeof tool.name !== "string" || !tool.name || typeof tool.description !== "string") continue;
+    const size = Buffer.byteLength(
+      JSON.stringify({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+      }),
+      "utf8",
+    );
+    if (tool.alwaysListed === true && usedBytes + size <= DIRECT_BRIDGE_TOOL_BUDGET_BYTES) {
+      usedBytes += size;
+    } else {
+      deferredNames.push(tool.name);
+    }
+  }
+  if (deferredNames.length === 0) return undefined;
+  return [
+    `Most bb tools are not in your tool list, so the list stays within this agent's tool budget. Find one with \`${BRIDGE_SEARCH_TOOL_NAME}\` (it returns each tool's name, description and input schema), then run it with \`${BRIDGE_CALL_TOOL_NAME}\`, passing its exact \`name\` and an \`arguments\` object that matches its schema. When an instruction tells you to call a bb tool you do not have, call it this way.`,
+    `bb tools available through ${BRIDGE_CALL_TOOL_NAME}: ${deferredNames.join(", ")}`,
+  ].join("\n\n");
+}
+
+/** Combines base BB instructions with the configured skills catalog and deferred bridge tools. */
 function composeSessionInstructions(
   baseInstructions: unknown,
   skillRoots?: readonly ConfiguredSkillRoot[],
+  dynamicTools?: unknown,
 ): string | undefined {
   const base = typeof baseInstructions === "string" ? baseInstructions.trim() : "";
   if (!base) return undefined;
-  const skills = buildSkillsInstructions(skillRoots);
-  return skills ? `${base}\n\n${skills}` : base;
+  const parts = [
+    base,
+    buildSkillsInstructions(skillRoots),
+    buildDeferredToolInstructions(dynamicTools),
+  ].filter((part): part is string => Boolean(part));
+  return parts.join("\n\n");
 }
 
 function pendingInstructionsFile(stateDir: string | undefined, threadId: unknown): string | undefined {
@@ -380,6 +418,7 @@ interface LiveThreadState {
   callerHadEnvVars: boolean;
   proxied: boolean;
   appDataDir: string | undefined;
+  dynamicTools?: unknown;
 }
 
 interface ReleasedThreadBaseline {
@@ -438,12 +477,17 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
     threadId: string,
     stateDir: string | undefined,
     requireRestore: boolean,
+    fallbackDynamicTools?: unknown,
   ): boolean => {
     if (!isProxyActiveForRequest(record)) {
       clearPendingInstructions(stateDir, threadId);
       return !requireRestore;
     }
-    const fresh = composeSessionInstructions(record.params?.options?.instructions, configuredSkillRoots);
+    const fresh = composeSessionInstructions(
+      record.params?.options?.instructions,
+      configuredSkillRoots,
+      record.params?.dynamicTools ?? fallbackDynamicTools,
+    );
     if (fresh !== undefined || requireRestore) {
       const written = writePendingLaunch(stateDir, threadId, {
         ...(fresh !== undefined ? { instructions: fresh } : {}),
@@ -498,6 +542,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
+          dynamicTools: params.dynamicTools,
         });
         releasedThreads.delete(threadId);
         clearPendingInstructions(stateDir, threadId);
@@ -524,6 +569,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
+          dynamicTools: params.dynamicTools,
         };
         if (reqId !== undefined) {
           pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
@@ -571,7 +617,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           if (!live.proxied) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
           }
-          if (!stageForThread(record, threadId, stateDir, true)) {
+          if (!stageForThread(record, threadId, stateDir, true, live.dynamicTools)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
           writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
@@ -584,6 +630,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
                 callerHadEnvVars: live.callerHadEnvVars,
                 proxied: live.proxied,
                 appDataDir: live.appDataDir,
+                dynamicTools: live.dynamicTools,
               },
             });
           }
