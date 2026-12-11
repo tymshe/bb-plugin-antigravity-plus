@@ -2444,3 +2444,212 @@ for (const [label, wrapper] of [
     });
   });
 }
+
+function sizedDynamicTool(name, targetUtf8Bytes, { alwaysListed = false, prefix = '' } = {}) {
+  const inputSchema = { type: 'object', properties: {} };
+  const baseBytes = Buffer.byteLength(JSON.stringify({ name, description: prefix, inputSchema }), 'utf8');
+  const pad = targetUtf8Bytes - baseBytes;
+  assert.ok(pad >= 0, `targetUtf8Bytes ${targetUtf8Bytes} too small for ${name} (base ${baseBytes})`);
+  const tool = { name, description: prefix + 'x'.repeat(pad), inputSchema };
+  if (alwaysListed) tool.alwaysListed = true;
+  assert.equal(
+    Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }), 'utf8'),
+    targetUtf8Bytes,
+  );
+  return tool;
+}
+
+async function queryBridgeToolsList(bridgeServer) {
+  const env = { ...process.env };
+  for (const entry of bridgeServer.env ?? []) env[entry.name] = entry.value;
+  const mcp = spawn(bridgeServer.command, bridgeServer.args, {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let nextId = 0;
+  const pending = new Map();
+  let stderr = '';
+  mcp.stderr.setEncoding('utf8');
+  mcp.stderr.on('data', chunk => { stderr += chunk; });
+  createInterface({ input: mcp.stdout }).on('line', raw => {
+    if (!raw.trim()) return;
+    const msg = JSON.parse(raw);
+    const waiter = pending.get(msg.id);
+    if (!waiter) return;
+    pending.delete(msg.id);
+    if (msg.error) waiter.reject(new Error(JSON.stringify(msg.error)));
+    else waiter.resolve(msg.result);
+  });
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for MCP ${method}. stderr: ${stderr}`)), 10_000);
+    pending.set(id, {
+      resolve: value => { clearTimeout(timer); resolve(value); },
+      reject: error => { clearTimeout(timer); reject(error); },
+    });
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  const closed = new Promise(resolve => mcp.once('close', resolve));
+  try {
+    await request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'parity-test', version: '1' },
+    });
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const listed = await request('tools/list', {});
+    return listed.tools.map(t => t.name);
+  } finally {
+    mcp.stdin.end();
+    const killTimer = setTimeout(() => mcp.kill(), 3000);
+    await closed;
+    clearTimeout(killTimer);
+  }
+}
+
+test('createSessionInstructionsCoordinator respects deferBridgeTools single-owner toggle', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-defer-toggle-'));
+  const dynamicTools = [
+    { name: 'thread_history_search', description: 'Search past turns.', inputSchema: { type: 'object', properties: {} } },
+  ];
+  const makeResume = threadId => ({
+    id: 1,
+    method: 'thread/resume',
+    params: {
+      threadId,
+      providerThreadId: 'sess-1',
+      dynamicTools,
+      options: { instructions: 'Base rules.' },
+    },
+  });
+  try {
+    const disabled = createSessionInstructionsCoordinator({ deferBridgeTools: false });
+    disabled.handleInboundRequest(makeResume('thr_disabled'), dir);
+    const disabledPending = JSON.parse(readFileSync(join(dir, 'pending', 'thr_disabled.json'), 'utf8'));
+    assert.equal(disabledPending.instructions, 'Base rules.');
+
+    const enabled = createSessionInstructionsCoordinator({ deferBridgeTools: true });
+    enabled.handleInboundRequest(makeResume('thr_enabled'), dir);
+    const enabledPending = JSON.parse(readFileSync(join(dir, 'pending', 'thr_enabled.json'), 'utf8'));
+    assert.match(enabledPending.instructions, /bb_search_tools/);
+    assert.match(enabledPending.instructions, /bb tools available through bb_call_tool: thread_history_search/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('proxy deferred-tool 16 KB budget cutoff matches real SDK thread/start, resume, auth reload, and live bb-bridge tools/list', { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+  const recordFile = join(root, 'record.jsonl');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+  // Total direct budget is 16,000 UTF-8 bytes:
+  //   always_a (8,000) + always_b (7,800) = 15,800 -> 200 bytes left.
+  //   always_overflow_plus_one (201 UTF-8 bytes with multi-byte chars, <200 UTF-16 code units) -> deferred.
+  //   always_exact_fit (200 UTF-8 bytes with multi-byte chars) -> admitted (greedy skip-and-continue, exact 16,000).
+  //   always_after_full (100 bytes) -> deferred (0 bytes left).
+  //   deferred_regular (100 bytes, alwaysListed omitted) -> deferred.
+  const cutoffTools = [
+    sizedDynamicTool('always_a', 8_000, { alwaysListed: true }),
+    sizedDynamicTool('always_b', 7_800, { alwaysListed: true }),
+    sizedDynamicTool('always_overflow_plus_one', 201, { alwaysListed: true, prefix: '€é😀 ' }),
+    sizedDynamicTool('always_exact_fit', 200, { alwaysListed: true, prefix: '€é😀 ' }),
+    sizedDynamicTool('always_after_full', 100, { alwaysListed: true }),
+    sizedDynamicTool('deferred_regular', 100, { alwaysListed: false }),
+  ];
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, RECORD_FILE: recordFile }, async ({ call, messages, waitFor }) => {
+    const startBase = sessionParams(root, 'thr_cutoff_start');
+    const started = await call('thread/start', {
+      ...startBase,
+      dynamicTools: cutoffTools,
+      options: { ...startBase.options, envVars: { BB_THREAD_ID: 'thr_cutoff_start' }, instructions: 'Cutoff rules.' },
+    });
+    const startSessionId = started.result?.providerThreadId;
+    assert.ok(startSessionId);
+
+    const turnFrom = messages.length;
+    assert.ok((await call('turn/start', {
+      ...startBase,
+      providerThreadId: startSessionId,
+      clientRequestId: 'creq_23456789ca',
+      input: [{ type: 'text', text: 'turn 1' }],
+      options: { ...startBase.options, envVars: { BB_THREAD_ID: 'thr_cutoff_start' } },
+    })).result);
+    await waitFor(m => messages.indexOf(m) >= turnFrom && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+
+    const recordedAfterStart = readRecorded();
+    const sessionNew = recordedAfterStart.find(m => m.method === 'session/new');
+    const bridgeServer = sessionNew?.params?.mcpServers?.find(s => s.name === 'bb-bridge');
+    assert.ok(bridgeServer, 'session/new must attach bb-bridge MCP server');
+
+    // 1. Live bb-bridge --mcp-stdio tools/list must match the exact 16,000-byte cutoff partition.
+    const liveListed = await queryBridgeToolsList(bridgeServer);
+    assert.deepEqual(liveListed, [
+      'always_a',
+      'always_b',
+      'always_exact_fit',
+      'bb_search_tools',
+      'bb_call_tool',
+    ]);
+
+    const sdkStartPrompt = recordedAfterStart
+      .find(m => m.method === 'session/resume' && m.params?.sessionId === startSessionId)
+      ?.params?._meta?.antigravity?.systemPrompt?.append;
+    assert.ok(sdkStartPrompt, 'SDK thread/start must emit deferred-tool instructions');
+    const deferredLine = /bb tools available through bb_call_tool: (.+)$/m.exec(sdkStartPrompt);
+    assert.ok(deferredLine, sdkStartPrompt);
+    const deferredNames = deferredLine[1].split(', ');
+    assert.deepEqual(deferredNames, ['always_overflow_plus_one', 'always_after_full', 'deferred_regular']);
+
+    // Exact complement parity between live tools/list and deferred-tool prompt list.
+    const directTools = liveListed.filter(name => name !== 'bb_search_tools' && name !== 'bb_call_tool');
+    assert.equal(directTools.some(name => deferredNames.includes(name)), false);
+    assert.deepEqual([...directTools, ...deferredNames].sort(), cutoffTools.map(t => t.name).sort());
+
+    // 2. Auth-reload turn/start (omitting dynamicTools) must match SDK thread/start byte-for-byte.
+    const reloadFrom = messages.length;
+    assert.ok((await call('turn/start', {
+      ...startBase,
+      providerThreadId: startSessionId,
+      clientRequestId: 'creq_23456789cb',
+      input: [{ type: 'text', text: 'turn 2 after auth reload' }],
+      options: {
+        ...startBase.options,
+        envVars: { BB_THREAD_ID: 'thr_cutoff_start', BB_ANTIGRAVITY_AUTH_EPOCH: '1-cutoff01' },
+        instructions: 'Cutoff rules.',
+      },
+    })).result);
+    await waitFor(m => messages.indexOf(m) >= reloadFrom && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const reloadedPrompt = readRecorded()
+      .filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === startSessionId)
+      .at(-1)?.params?._meta?.antigravity?.systemPrompt?.append;
+    assert.strictEqual(
+      reloadedPrompt,
+      sdkStartPrompt,
+      'auth-reload turn/start instructions must match SDK thread/start byte-for-byte at the 16 KB cutoff',
+    );
+    await call('thread/stop', { threadId: 'thr_cutoff_start', intent: 'release' });
+
+    // 3. Proxy thread/resume with the same cutoff catalog must match SDK thread/start byte-for-byte.
+    const resumeBase = sessionParams(root, 'thr_cutoff_resume');
+    const resumed = await call('thread/resume', {
+      ...resumeBase,
+      providerThreadId: 'cutoff-resume-session',
+      dynamicTools: cutoffTools,
+      options: { ...resumeBase.options, envVars: { BB_THREAD_ID: 'thr_cutoff_resume' }, instructions: 'Cutoff rules.' },
+    });
+    assert.equal(resumed.result?.providerThreadId, 'cutoff-resume-session');
+    const resumedPrompt = readRecorded()
+      .find(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === 'cutoff-resume-session')
+      ?.params?._meta?.antigravity?.systemPrompt?.append;
+    assert.strictEqual(
+      resumedPrompt,
+      sdkStartPrompt,
+      'thread/resume instructions must match SDK thread/start byte-for-byte at the 16 KB cutoff',
+    );
+  });
+});

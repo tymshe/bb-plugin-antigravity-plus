@@ -3,7 +3,7 @@ import { experimental_defineHostEntry, experimental_filterResolvedNativeRoots, e
 import { threadStartParamsSchema, threadResumeParamsSchema, threadForkParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createAutoCompactionTracker } from "./auto-compaction.ts";
 import { createBackgroundTaskTracker, defaultBackgroundTaskStatePath } from "./background-tasks.ts";
-import { ANTIGRAVITY_ACP_DIALECT_ID, applyThreadCommandDescriptionMessage, onToolUpdate, registerAntigravityAcpDialect } from "./dialect.ts";
+import { ANTIGRAVITY_ACP_DIALECT_ID, antigravityAcpDialect, applyThreadCommandDescriptionMessage, onToolUpdate, registerAntigravityAcpDialect } from "./dialect.ts";
 import { jsonlOutput, presentModeControlMessage } from "./mode-controls.ts";
 import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
@@ -82,6 +82,7 @@ function getQuotaLimits() {
 function getSessionInstructions() {
   return sessionInstructions ??= createSessionInstructionsCoordinator({
     resolveAppDataDir: request => resolveAntigravityLaunchProfile(request).appDataDir,
+    deferBridgeTools: antigravityAcpDialect.deferBridgeTools === true,
   });
 }
 

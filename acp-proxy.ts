@@ -232,18 +232,19 @@ function buildDeferredToolInstructions(dynamicTools: unknown): string | undefine
   ].join("\n\n");
 }
 
-/** Combines base BB instructions with the configured skills catalog and deferred bridge tools. */
+/** Combines base BB instructions with the configured skills catalog and optional deferred bridge tools. */
 function composeSessionInstructions(
   baseInstructions: unknown,
   skillRoots?: readonly ConfiguredSkillRoot[],
   dynamicTools?: unknown,
+  deferBridgeTools = false,
 ): string | undefined {
   const base = typeof baseInstructions === "string" ? baseInstructions.trim() : "";
   if (!base) return undefined;
   const parts = [
     base,
     buildSkillsInstructions(skillRoots),
-    buildDeferredToolInstructions(dynamicTools),
+    deferBridgeTools ? buildDeferredToolInstructions(dynamicTools) : undefined,
   ].filter((part): part is string => Boolean(part));
   return parts.join("\n\n");
 }
@@ -410,6 +411,8 @@ export interface SessionInstructionsCoordinatorOptions {
   resolveAppDataDir?: (request: unknown) => string | undefined;
   /** Optional stamp reader override for tests. Defaults to `readAgyAuthStateStamp`. */
   readAuthStateStamp?: (appDataDir: string | undefined) => string | undefined;
+  /** Mirrors `antigravityAcpDialect.deferBridgeTools` so restored sessions emit deferred-tool instructions only when deferral is enabled. */
+  deferBridgeTools?: boolean;
 }
 
 interface LiveThreadState {
@@ -450,6 +453,7 @@ function syncSteerAuthEnv(envVars: unknown, live: LiveThreadState): void {
 export function createSessionInstructionsCoordinator(options?: SessionInstructionsCoordinatorOptions) {
   const resolveAppDataDir = options?.resolveAppDataDir ?? defaultResolveAppDataDir;
   const readStamp = options?.readAuthStateStamp ?? readAgyAuthStateStamp;
+  const deferBridgeTools = options?.deferBridgeTools === true;
   let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
   // Unbounded for loaded workers (deleted on thread/stop and thread/discard, or replaced on a new start/resume).
   const liveThreads = new Map<string, LiveThreadState>();
@@ -487,6 +491,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       record.params?.options?.instructions,
       configuredSkillRoots,
       record.params?.dynamicTools ?? fallbackDynamicTools,
+      deferBridgeTools,
     );
     if (fresh !== undefined || requireRestore) {
       const written = writePendingLaunch(stateDir, threadId, {
