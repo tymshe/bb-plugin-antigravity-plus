@@ -1385,6 +1385,7 @@ test('session coordinator fails closed when launch resolution leaves acpLaunchSp
       method: 'thread/start',
       params: { threadId: 'thr_unwrapped', options: { envVars: { BB_THREAD_ID: 'thr_unwrapped' }, providerOptions: { acpLaunchSpec: unwrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-unwrapped' } });
 
     // Subsequent auth-reload turn/start must fail closed even if the new request carries a wrapped spec.
     const reloadErr = coordinator.handleInboundRequest({
@@ -1729,6 +1730,7 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
       method: 'thread/start',
       params: { threadId: 'thr_undef', options: { envVars: {}, providerOptions: { acpLaunchSpec: wrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-undef' } });
 
     stamp = 'file:1:1:29';
     const turnReq = {
@@ -1751,6 +1753,7 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
       method: 'thread/start',
       params: { threadId: 'thr_empty_steer', options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 3, result: { providerThreadId: 'sess-empty-steer' } });
     const emptySteer = {
       id: 4,
       method: 'turn/steer',
@@ -1778,6 +1781,7 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
       method: 'thread/start',
       params: { threadId: 'thr_stray', options: { envVars: { BB_THREAD_ID: 'thr_stray' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 10, result: { providerThreadId: 'sess-stray' } });
     assert.equal(coordinator.handleInboundRequest({
       id: 11,
       method: 'thread/stop',
@@ -1816,12 +1820,14 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
       method: 'thread/start',
       params: { threadId: 'thr_long_lived', options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 100, result: { providerThreadId: 'sess-long-lived' } });
     for (let i = 0; i < 600; i += 1) {
       assert.equal(coordinator.handleInboundRequest({
         id: 200 + i,
         method: 'thread/start',
         params: { threadId: `thr_churn_${i}`, options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
       }, root), undefined);
+      coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 200 + i, result: { providerThreadId: `sess-churn-${i}` } });
     }
     stamp = 'file:600:2:29';
     const longLivedTurn = {
@@ -1841,6 +1847,7 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
       method: 'thread/start',
       params: { threadId: 'thr_fail_nochange', options: { envVars: { BB_THREAD_ID: 'thr_fail_nochange' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
     }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 1000, result: { providerThreadId: 'sess-fail-nochange' } });
     assert.equal(coordinator.handleInboundRequest({
       id: 1001,
       method: 'thread/stop',
@@ -1862,6 +1869,32 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
     }, root), undefined);
     const afterFailedNoChange = JSON.parse(readFileSync(join(root, 'pending', 'thr_fail_nochange.json'), 'utf8'));
     assert.equal(afterFailedNoChange.requireRestore, true, 'failed no-change resume must preserve released baseline for next login + resume');
+
+    // 6. Failed thread/start must NOT leave a phantom liveThreads entry.
+    stamp = 'file:900:1:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 2000,
+      method: 'thread/start',
+      params: { threadId: 'thr_failed_start', options: { envVars: { BB_THREAD_ID: 'thr_failed_start' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 2000, error: { code: -32000, message: 'start rejected' } });
+    // Stopping and resuming with a new stamp must NOT find a released baseline from the failed start.
+    stamp = 'file:901:2:29';
+    coordinator.handleInboundRequest({
+      id: 2001,
+      method: 'thread/stop',
+      params: { threadId: 'thr_failed_start' },
+    }, root);
+    coordinator.handleInboundRequest({
+      id: 2002,
+      method: 'thread/resume',
+      params: { threadId: 'thr_failed_start', options: { envVars: { BB_THREAD_ID: 'thr_failed_start' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root);
+    assert.equal(
+      readdirSync(join(root, 'pending')).includes('thr_failed_start.json'),
+      false,
+      'failed thread/start must not leave a phantom liveThreads entry that later stages requireRestore',
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

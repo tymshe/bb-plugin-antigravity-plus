@@ -541,16 +541,21 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         const appDataDir = resolveAppDataDir(record);
         const hostAuthState = readStamp(appDataDir);
         writeHostAuthStateEnv(record, hostAuthState, true);
-        liveThreads.set(threadId, {
+        const nextState: LiveThreadState = {
           manualEpoch,
           hostAuthState,
           callerHadEnvVars,
           proxied: isProxyActiveForRequest(record),
           appDataDir,
           dynamicTools: params.dynamicTools,
-        });
-        releasedThreads.delete(threadId);
+        };
         clearPendingInstructions(stateDir, threadId);
+        if (reqId !== undefined) {
+          pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
+        } else {
+          liveThreads.set(threadId, nextState);
+          releasedThreads.delete(threadId);
+        }
         return undefined;
       }
 

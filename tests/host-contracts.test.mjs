@@ -595,6 +595,7 @@ bridge.handleLine(JSON.stringify({
   jsonrpc: '2.0', id: 2, method: 'thread/stop',
   params: { threadId: 'thr-order' },
 }));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { ok: true } }) + '\\n');
 
 // 2. Advance the auth state file so the resumed worker requires restore guard against releasedThreads.
 writeFileSync(authStateFile, JSON.stringify({ state: 'v2-refreshed-longer-stamp' }));
@@ -798,6 +799,194 @@ const emittedAfterReset = emitted.length;
 process.stdout.write(subagentApproval(902, 'thr-a'));
 await Promise.resolve();
 assert.equal(emitted.length, emittedAfterReset + 1, 'real session.reset must release active policy so later requests are no longer auto-handled');
+
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});
+
+test('rejected thread/stop, thread/discard, and thread/start leave sibling coordinators and disk state intact until accepted', posix, async t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const [cwd, dataDir] = process.argv.slice(1);
+const geminiDir = join(cwd, 'home', '.gemini');
+const appDataDir = join(geminiDir, 'antigravity-cli');
+const authStateFile = join(appDataDir, 'cache', 'acp-auth-state.json');
+const sessionUuid = '11111111-2222-4333-8444-555555555555';
+const transcriptFile = join(appDataDir, 'brain', sessionUuid, '.system_generated', 'logs', 'transcript.jsonl');
+const bindingsFile = join(dataDir, 'profile-bindings.json');
+const tasksFile = join(dataDir, 'background-tasks.json');
+mkdirSync(join(appDataDir, 'cache'), { recursive: true });
+mkdirSync(join(appDataDir, 'brain', sessionUuid, '.system_generated', 'logs'), { recursive: true });
+writeFileSync(authStateFile, JSON.stringify({ state: 'v1' }));
+writeFileSync(transcriptFile, JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', step_index: 1, input_tokens: 100, output_tokens: 20 }) + '\\n');
+
+const origWrite = process.stdout.write.bind(process.stdout);
+const emitted = [];
+const sdkReceived = [];
+process.stdout.write = chunk => {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+  for (const line of text.split('\\n')) {
+    if (line.trim()) emitted.push(JSON.parse(line));
+  }
+  return true;
+};
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = line => { sdkReceived.push(JSON.parse(line)); };
+
+bridge.start({ dataDir });
+const baseOptions = {
+  permissionMode: 'accept-edits',
+  permissionScope: 'workspace',
+  approvalReviewer: 'user',
+  permissionEscalation: 'ask',
+  envVars: { BB_THREAD_ID: 'thr-live' },
+  providerOptions: {
+    autoApprove: true,
+    promptOnSandboxEscape: true,
+    providerSubagentsEnabled: false,
+    acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+  },
+};
+
+// 1. Open thr-live, register an active background task, record a sandbox escape, and advance transcript usage.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'thread/start',
+  params: { threadId: 'thr-live', cwd, instructionMode: 'append', options: baseOptions },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId: 'thr-live', providerThreadId: sessionUuid } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-live', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { providerThreadId: sessionUuid } }) + '\\n');
+
+// Register an active background command via the real stdout pipeline and record a sandbox-escape command item.
+const bgToolEvent = {
+  toolCallId: 'cmd_bg_1',
+  sessionUpdate: 'tool_call_update',
+  name: 'run_command',
+  title: 'run_command',
+  status: 'completed',
+  rawInput: { CommandLine: 'sleep 30', BypassSandbox: true },
+  content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: task-live-1\\nTask Description: build\\n' } }],
+};
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: {
+    threadId: 'thr-live',
+    deltas: [
+      { kind: 'item.open', key: { providerItemId: 'cmd_esc_1' }, item: { type: 'command', command: 'curl example.com' }, presentation: { badge: 'Outside of sandbox' } },
+      { kind: 'item.close', key: { providerItemId: 'cmd_bg_1' }, status: 'completed', item: { type: 'command', command: 'sleep 30' }, resultText: 'Tool is running as a background task with task id: task-live-1', noTurnFallback: { raw: { params: { update: bgToolEvent } } } },
+    ],
+  },
+}) + '\\n');
+assert.equal(existsSync(bindingsFile), true);
+assert.equal(existsSync(tasksFile), true);
+assert.ok(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'));
+
+// 2. Rejected request-form thread/stop (-32602) must NOT emit interrupted close deltas or wipe any coordinator state.
+const emittedBeforeRejectedStop = emitted.length;
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 2, method: 'thread/stop',
+  params: { threadId: 'thr-live' },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, error: { code: -32602, message: 'Invalid params' } }) + '\\n');
+const stopErrorDeltas = emitted.slice(emittedBeforeRejectedStop).filter(m => m.method === 'thread/delta');
+assert.equal(stopErrorDeltas.length, 0, 'rejected thread/stop must emit zero interrupted background-task deltas');
+assert.ok(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'), 'rejected thread/stop must preserve persisted background task');
+
+// 3. Rejected request-form thread/discard (-32602) must NOT delete profile-bindings.json or any coordinator state.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 3, method: 'thread/discard',
+  params: { threadId: 'thr-live' },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 3, error: { code: -32602, message: 'Invalid params' } }) + '\\n');
+assert.ok(JSON.parse(readFileSync(bindingsFile, 'utf8')).bindings.some(b => b.threadId === 'thr-live'), 'rejected thread/discard must keep profile-bindings.json intact');
+assert.ok(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'), 'rejected thread/discard must preserve persisted background task');
+
+// Verify live state survived both rejections:
+// (a) sandboxEscapeByThread still escalates cmd_esc_1 approval to the user (not auto-approved).
+const emittedBeforeEscape = emitted.length;
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', id: 910, method: 'interaction/request',
+  params: {
+    threadId: 'thr-live',
+    payload: {
+      kind: 'approval',
+      availableDecisions: ['approve', 'deny'],
+      subject: { kind: 'command', command: 'curl example.com', itemKey: { providerItemId: 'cmd_esc_1' } },
+    },
+  },
+}) + '\\n');
+await Promise.resolve();
+assert.equal(emitted.length, emittedBeforeEscape + 1, 'sandboxEscapeByThread must survive rejected stop/discard and prompt user');
+
+// (b) sessionInstructions still holds thr-live in liveThreads, so a new auth stamp triggers requireRestore on turn/start.
+writeFileSync(authStateFile, JSON.stringify({ state: 'v2-changed-stamp' }));
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 4, method: 'turn/start',
+  params: { threadId: 'thr-live', providerThreadId: sessionUuid, clientRequestId: 'creq_23456789ab', input: [{ type: 'text', text: 'hi' }], options: baseOptions },
+}));
+const pendingFile = join(dataDir, 'acp-proxy', 'instructions', 'pending', 'thr-live.json');
+assert.equal(existsSync(pendingFile), true, 'liveThreads must survive rejected stop/discard and stage requireRestore on auth change');
+assert.equal(JSON.parse(readFileSync(pendingFile, 'utf8')).requireRestore, true);
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 4, result: { ok: true } }) + '\\n');
+
+// (c) autoCompactionTracker still tracks thr-live's transcript offset and emits incremental usage deltas.
+writeFileSync(transcriptFile, JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', step_index: 2, input_tokens: 50, output_tokens: 10 }) + '\\n', { flag: 'a' });
+const emittedBeforeUsage = emitted.length;
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-live', deltas: [{ kind: 'turn.boundary', status: 'completed' }] },
+}) + '\\n');
+const usageDelta = emitted.slice(emittedBeforeUsage).flatMap(m => m.params?.deltas ?? []).find(d => d.kind === 'usage');
+assert.ok(usageDelta, 'autoCompactionTracker must survive rejected stop/discard and keep emitting incremental usage deltas');
+assert.equal(usageDelta.last.inputTokens, 50);
+
+// 4. Failed thread/start must NOT leave a phantom liveThreads entry in sessionInstructions.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 5, method: 'thread/start',
+  params: { threadId: 'thr-failed-start', cwd, instructionMode: 'append', options: { ...baseOptions, envVars: { BB_THREAD_ID: 'thr-failed-start' } } },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 5, error: { code: -32000, message: 'spawn failed' } }) + '\\n');
+writeFileSync(authStateFile, JSON.stringify({ state: 'v3-changed-again' }));
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 6, method: 'turn/start',
+  params: { threadId: 'thr-failed-start', providerThreadId: sessionUuid, clientRequestId: 'creq_23456789ac', input: [{ type: 'text', text: 'stray' }], options: { ...baseOptions, envVars: { BB_THREAD_ID: 'thr-failed-start' } } },
+}));
+assert.equal(
+  existsSync(join(dataDir, 'acp-proxy', 'instructions', 'pending', 'thr-failed-start.json')),
+  false,
+  'failed thread/start must not leave a phantom liveThreads entry that triggers requireRestore',
+);
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 6, error: { code: -32000, message: 'no session' } }) + '\\n');
+
+// 5. Accepted thread/discard MUST emit interrupted background-task deltas BEFORE the reply and clean up profile-bindings.json.
+const emittedBeforeDiscard = emitted.length;
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 7, method: 'thread/discard',
+  params: { threadId: 'thr-live' },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 7, result: { ok: true } }) + '\\n');
+const afterDiscard = emitted.slice(emittedBeforeDiscard);
+assert.equal(afterDiscard.length, 2, 'accepted thread/discard must emit close delta followed by result');
+assert.equal(afterDiscard[0].method, 'thread/delta');
+assert.equal(afterDiscard[0].params.deltas[0].status, 'interrupted');
+assert.equal(afterDiscard[1].id, 7);
+assert.equal(JSON.parse(readFileSync(bindingsFile, 'utf8')).bindings.some(b => b.threadId === 'thr-live'), false, 'accepted thread/discard must remove profile-bindings.json entry');
+assert.equal(JSON.parse(readFileSync(tasksFile, 'utf8')).tasks.some(task => task.taskId === 'task-live-1'), false, 'accepted thread/discard must remove persisted task');
 
 sdkBridge.handleLine = origForward;
 origWrite('OK\\n');

@@ -441,16 +441,30 @@ const POLICY_COMMIT_METHODS = new Set([
   "thread/resume",
   "thread/fork",
   "turn/start",
-  "thread/stop",
-  "thread/discard",
 ]);
 const MAX_PENDING_POLICY_COMMITS = 512;
 interface PendingPolicyCommit {
   readonly id: string | number;
   previousSnapshot: ReturnType<typeof snapshotThreadPolicy>;
 }
+interface PendingThreadTeardown {
+  readonly method: "thread/stop" | "thread/discard";
+  readonly threadId: string;
+  readonly request: unknown;
+}
 const pendingPolicyCommitsByThread = new Map<string, PendingPolicyCommit[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
+const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
+
+function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardown): string[] {
+  getProfileBindings().handleRequest(request);
+  getSessionInstructions().handleInboundRequest(request, proxyStateDir);
+  getAutoCompactionTracker().handleInboundRequest(request);
+  const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(request);
+  notifyThreadLifecycle(method === "thread/stop" ? "onThreadStop" : "onThreadDiscard", threadId);
+  if (closeDeltas.length === 0) return [];
+  return [JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })];
+}
 
 function recordPendingPolicyCommit(
   requestId: string | number,
@@ -509,6 +523,7 @@ function processBridgeOutputLine(line: string): string[] {
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
   // rewritten into STATE_ERROR or MISMATCH rolls back policy and preserves releasedThreads.
   const profileChanged = getProfileBindings().processStdoutMessage(message);
+  let teardownDeltaLines: string[] = [];
   if (
     message &&
     !message.method &&
@@ -516,6 +531,13 @@ function processBridgeOutputLine(line: string): string[] {
     ("result" in message || "error" in message)
   ) {
     settlePendingPolicyCommit(message.id, Boolean(message.error));
+    const pendingTeardown = pendingThreadTeardowns.get(message.id);
+    if (pendingTeardown) {
+      pendingThreadTeardowns.delete(message.id);
+      if (!message.error) {
+        teardownDeltaLines = commitThreadTeardown(pendingTeardown);
+      }
+    }
   }
   getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
@@ -544,9 +566,10 @@ function processBridgeOutputLine(line: string): string[] {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
-  return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
+  const responseLine = profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
-    : line];
+    : line;
+  return teardownDeltaLines.length > 0 ? [...teardownDeltaLines, responseLine] : [responseLine];
 }
 
 function ensureStdoutFilter() {
@@ -587,6 +610,7 @@ const hostThreadState: ThreadLifecycle = {
     for (const collection of hostThreadCollections) collection.clear();
     pendingPolicyCommitsByThread.clear();
     pendingPolicyThreadByRequestId.clear();
+    pendingThreadTeardowns.clear();
     unscopedSandboxEscapeIds.clear();
   },
 };
@@ -709,10 +733,13 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
 }
 
 function snapshotThreadPolicy(threadId: string) {
+  const escapes = sandboxEscapeByThread.get(threadId);
   return {
     threadId,
     hadCommandDescriptions: commandDescriptionsThreads.has(threadId),
     commandDescriptions: commandDescriptionsThreads.get(threadId),
+    hadSandboxEscapes: escapes !== undefined,
+    sandboxEscapes: escapes ? [...escapes] : undefined,
     hadCwd: threadCwds.has(threadId),
     cwd: threadCwds.get(threadId),
     hadNativeAutoOffered: nativeAutoOffered.has(threadId),
@@ -727,6 +754,13 @@ function restoreThreadPolicy(snapshot: ReturnType<typeof snapshotThreadPolicy>):
     commandDescriptionsThreads.set(threadId, snapshot.commandDescriptions);
   } else {
     commandDescriptionsThreads.delete(threadId);
+  }
+  if (snapshot.hadSandboxEscapes && snapshot.sandboxEscapes !== undefined) {
+    const restored = new BoundedSet<string>(MAX_TRACKED_SANDBOX_ESCAPES);
+    for (const itemId of snapshot.sandboxEscapes) restored.add(itemId);
+    sandboxEscapeByThread.set(threadId, restored);
+  } else {
+    sandboxEscapeByThread.delete(threadId);
   }
   if (snapshot.hadCwd && snapshot.cwd !== undefined) threadCwds.set(threadId, snapshot.cwd);
   else threadCwds.delete(threadId);
@@ -769,15 +803,39 @@ export const experimental_providerBridge = {
     // Reject 0-byte localImage attachments before mutating profile or launch state.
     const emptyImageError = findEmptyLocalImageError(parsed);
     if (emptyImageError) return writeRequestError(emptyImageError);
+
+    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
+    const method = typeof request?.method === "string" ? request.method : undefined;
+    const id = request?.id;
+    const hasRequestId = typeof id === "string" || typeof id === "number";
+    const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
+    // Defer destructive request-form thread/stop and thread/discard teardown until the SDK accepts it;
+    // notification-form messages (no id) never receive a reply and release immediately.
+    if ((method === "thread/stop" || method === "thread/discard") && threadId !== undefined) {
+      if (hasRequestId) {
+        pendingThreadTeardowns.set(id, { method, threadId, request: parsed });
+        try {
+          experimental_acpProviderBridge.handleLine(line);
+        } catch (error) {
+          pendingThreadTeardowns.delete(id);
+          writeRequestError({ id, message: error instanceof Error ? error.message : "Antigravity bridge request failed." });
+        }
+        return;
+      }
+      const deltaLines = commitThreadTeardown({ method, threadId, request: parsed });
+      if (deltaLines.length > 0) {
+        const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
+        for (const deltaLine of deltaLines) write(`${deltaLine}\n`);
+      }
+      experimental_acpProviderBridge.handleLine(line);
+      return;
+    }
+
     // Admission checks the original launch profile before the request can change runtime state.
     const profile = getProfileBindings();
     const profileError = profile.handleRequest(parsed);
     if (profileError) return writeRequestError(profileError);
 
-    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
-    const id = request?.id;
-    const hasRequestId = typeof id === "string" || typeof id === "number";
-    const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
     let policySnapshot: ReturnType<typeof snapshotThreadPolicy> | null = null;
     try {
       // Phase 2: pure enrichment. Policy maps stay untouched until the request is accepted.
@@ -804,8 +862,8 @@ export const experimental_providerBridge = {
       const trackAsyncPolicyRollback =
         policySnapshot !== null &&
         hasRequestId &&
-        typeof request?.method === "string" &&
-        POLICY_COMMIT_METHODS.has(request.method);
+        method !== undefined &&
+        POLICY_COMMIT_METHODS.has(method);
       preparedSubagent.commit();
       rememberHostThreadMetadata(defaults.parsed);
       if (trackAsyncPolicyRollback && threadId !== undefined && policySnapshot !== null) {
@@ -823,10 +881,6 @@ export const experimental_providerBridge = {
         write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
       }
       warnIfNativeAutoUnavailable(enriched);
-      if (threadId !== undefined) {
-        if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
-        if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
-      }
       experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
       if (hasRequestId) settlePendingPolicyCommit(id, false);
