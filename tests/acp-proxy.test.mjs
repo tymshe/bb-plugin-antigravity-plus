@@ -1134,6 +1134,9 @@ test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker i
     const base = sessionParams(root, 'thr_auth_reload');
     const started = await call('thread/start', {
       ...base,
+      dynamicTools: [
+        { name: 'thread_history_search', description: 'Search past turns.', inputSchema: { type: 'object', properties: {} } },
+      ],
       options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auth_reload' }, instructions: 'Initial rules.' },
     });
     const sessionId = started.result?.providerThreadId;
@@ -1183,7 +1186,13 @@ test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker i
       'auth reload must restore the existing session without falling back to a second session/new',
     );
     const loads = recorded.filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === sessionId);
-    assert.match(loads.at(-1)?.params?._meta?.antigravity?.systemPrompt?.append ?? '', /Post-reload rules\./);
+    const reloadedPrompt = loads.at(-1)?.params?._meta?.antigravity?.systemPrompt?.append ?? '';
+    assert.match(reloadedPrompt, /Post-reload rules\./);
+    assert.match(
+      reloadedPrompt,
+      /bb tools available through bb_call_tool: thread_history_search/,
+      'auth reload turn/start must retain deferred bb-bridge tool instructions from thread/start',
+    );
 
     // Subsequent turn at the same epoch reuses the rebuilt worker.
     await runTurn('creq_23456789ag', { BB_THREAD_ID: 'thr_auth_reload', BB_ANTIGRAVITY_AUTH_EPOCH: '1-a1b2c3d4' });
