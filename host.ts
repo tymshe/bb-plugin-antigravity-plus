@@ -433,7 +433,8 @@ export function closeOpenAssistantStream<Delta extends { kind?: string; channel?
   return ordered ?? deltas;
 }
 
-let openingIdentityThread: string | undefined;
+const MAX_OPENING_IDENTITY_THREADS = 512;
+const openingIdentityThreads = new BoundedSet<string>(MAX_OPENING_IDENTITY_THREADS);
 
 const POLICY_COMMIT_METHODS = new Set([
   "thread/start",
@@ -501,10 +502,9 @@ function processBridgeOutputLine(line: string): string[] {
   let message;
   try { message = JSON.parse(line); } catch { return [line]; }
 
-  const justOpened = openingIdentityThread;
-  openingIdentityThread = message?.method === "thread/identity" && typeof message.params?.threadId === "string"
-    ? message.params.threadId
-    : undefined;
+  if (message?.method === "thread/identity" && typeof message.params?.threadId === "string") {
+    openingIdentityThreads.add(message.params.threadId);
+  }
   if (interceptApprovalMessage(message)) return [];
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
   // rewritten into STATE_ERROR or MISMATCH rolls back policy and preserves releasedThreads.
@@ -536,9 +536,11 @@ function processBridgeOutputLine(line: string): string[] {
   // quota notice, and so quota exhaustion during manual /compact closes as failed.
   const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
-    // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker.
+    // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker,
+    // keyed per thread so interleaved messages from other threads cannot clobber the opening marker.
+    const wasOpeningIdentity = openingIdentityThreads.delete(params.threadId);
     if (params.deltas.some((delta: { kind?: unknown }) => delta?.kind === "session.ended" ||
-      (delta?.kind === "session.reset" && justOpened !== params.threadId))) {
+      (delta?.kind === "session.reset" && !wasOpeningIdentity))) {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
@@ -569,6 +571,7 @@ interface ThreadLifecycle {
 const hostThreadCollections = [
   commandDescriptionsThreads,
   sandboxEscapeByThread, threadCwds, openAssistantStreams, nativeAutoOffered, nativeAutoWarned,
+  openingIdentityThreads,
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
@@ -585,7 +588,6 @@ const hostThreadState: ThreadLifecycle = {
     pendingPolicyCommitsByThread.clear();
     pendingPolicyThreadByRequestId.clear();
     unscopedSandboxEscapeIds.clear();
-    openingIdentityThread = undefined;
   },
 };
 

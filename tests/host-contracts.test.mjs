@@ -702,3 +702,112 @@ test('lazy call_mcp_tool updates with kind execute emit native BB tool deltas th
     assert.equal(closed.resultText, '{"pong":"hello"}');
   });
 });
+
+test('interleaved stdout frames from another thread do not trigger premature onSessionEnded on opening session.reset', posix, async t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const [cwd, dataDir] = process.argv.slice(1);
+const bindingsFile = join(dataDir, 'profile-bindings.json');
+const origWrite = process.stdout.write.bind(process.stdout);
+const emitted = [];
+const sdkReceived = [];
+process.stdout.write = (chunk, ...rest) => {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+  for (const line of text.split('\\n')) {
+    if (line.trim()) emitted.push(JSON.parse(line));
+  }
+  return true;
+};
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = line => { sdkReceived.push(JSON.parse(line)); };
+
+bridge.start({ dataDir });
+const baseOptions = {
+  permissionMode: 'accept-edits',
+  permissionScope: 'workspace',
+  approvalReviewer: 'user',
+  permissionEscalation: 'ask',
+  providerOptions: {
+    autoApprove: true,
+    promptOnSandboxEscape: true,
+    providerSubagentsEnabled: false,
+    acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+  },
+};
+
+// Open thread B first so it has an active subagent policy.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'thread/start',
+  params: { threadId: 'thr-b', cwd, instructionMode: 'append', options: baseOptions },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId: 'thr-b', providerThreadId: 'sess-b' } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-b', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-b' } }) + '\\n');
+
+const subagentApproval = (id, threadId) => JSON.stringify({
+  jsonrpc: '2.0',
+  id,
+  method: 'interaction/request',
+  params: {
+    threadId,
+    payload: {
+      kind: 'approval',
+      availableDecisions: ['approve', 'deny'],
+      subject: { kind: 'tool_use', tool: 'invoke_subagent' },
+    },
+  },
+}) + '\\n';
+
+// Start thread A, then interleave another thread's delta and an intercepted interaction/request
+// between thread A's thread/identity and its opening session.reset.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 2, method: 'thread/start',
+  params: { threadId: 'thr-a', cwd, instructionMode: 'append', options: baseOptions },
+}));
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/identity', params: { threadId: 'thr-a', providerThreadId: 'sess-a' } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-b', deltas: [{ kind: 'item.textDelta', channel: 'agentMessage', text: 'concurrent' }] } }) + '\\n');
+const repliesBeforeInterleaved = sdkReceived.length;
+process.stdout.write(subagentApproval(900, 'thr-b'));
+await Promise.resolve();
+assert.equal(sdkReceived.length, repliesBeforeInterleaved + 1, 'interleaved thread B subagent approval must take the interceptApprovalMessage early return');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-a', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { providerThreadId: 'sess-a' } }) + '\\n');
+
+// Thread A must have persisted its profile binding and retained its disabled-subagent policy.
+assert.equal(existsSync(bindingsFile), true, 'profile-bindings.json must exist');
+const bindings = JSON.parse(readFileSync(bindingsFile, 'utf8')).bindings;
+assert.ok(bindings.some(b => b.threadId === 'thr-a' && b.sessionIds.includes('sess-a')), 'thread A profile binding must survive interleaved frames');
+
+const repliesBefore = sdkReceived.length;
+const emittedBefore = emitted.length;
+process.stdout.write(subagentApproval(901, 'thr-a'));
+await Promise.resolve();
+assert.equal(sdkReceived.length, repliesBefore + 1, 'thread A subagent request must still be intercepted and denied');
+assert.equal(sdkReceived.at(-1).result?.decision, 'deny');
+assert.equal(emitted.length, emittedBefore, 'intercepted thread A subagent request must not reach BB');
+
+// A subsequent real session.reset on thread A MUST still fire onSessionEnded (marker was consumed).
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'thread/delta', params: { threadId: 'thr-a', deltas: [{ kind: 'session.reset' }] } }) + '\\n');
+const emittedAfterReset = emitted.length;
+process.stdout.write(subagentApproval(902, 'thr-a'));
+await Promise.resolve();
+assert.equal(emitted.length, emittedAfterReset + 1, 'real session.reset must release active policy so later requests are no longer auto-handled');
+
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});
