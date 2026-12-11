@@ -1,6 +1,6 @@
-import { openSync, closeSync, fstatSync, readSync, statSync } from 'node:fs';
+import { closeSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, BoundedMap, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from './runtime-primitives.ts';
+import { atomicWriteFile, BoundedMap, defaultPluginDataDir, openRegularFileReadOnly, readBoundedRegularFile, withFileLock } from './runtime-primitives.ts';
 import { StringDecoder } from 'node:string_decoder';
 import {
   commandOutputText, extractEventOutputText, inferAntigravityToolName, isValidBackgroundTaskId, normalizeFileUri, parseAntigravityCommandOutput,
@@ -416,25 +416,26 @@ export function createBackgroundTaskTracker(options: {
   }
   function poll() {
     for (const [thread, paths] of watchers) for (const [path, state] of paths) {
-      let fd: number | undefined;
       let text = '';
-      try {
-        fd = openSync(path, 'r');
-        const size = fstatSync(fd).size;
-        if (size < state.offset) { state.offset = 0; state.partial = ''; state.decoder = new StringDecoder('utf8'); }
-        for (let chunk = 0; chunk < MAX_TRANSCRIPT_CHUNKS_PER_POLL && size > state.offset; chunk += 1) {
-          const toRead = Math.min(size - state.offset, maxReadBytes);
-          const buffer = Buffer.allocUnsafe(toRead);
-          const count = readSync(fd, buffer, 0, toRead, state.offset);
-          if (count <= 0) break;
-          state.offset += count;
-          const appended = state.partial + state.decoder.write(buffer.subarray(0, count));
-          const end = appended.lastIndexOf('\n');
-          state.partial = boundTranscriptLine(appended.slice(end + 1));
-          if (end !== -1) text += appended.slice(0, end + 1);
-        }
-      } catch { /* The CLI may not have created the transcript yet. */ }
-      finally { if (fd !== undefined) closeSync(fd); }
+      const opened = openRegularFileReadOnly(path);
+      if (opened.ok) {
+        const { fd, size } = opened.handle;
+        try {
+          if (size < state.offset) { state.offset = 0; state.partial = ''; state.decoder = new StringDecoder('utf8'); }
+          for (let chunk = 0; chunk < MAX_TRANSCRIPT_CHUNKS_PER_POLL && size > state.offset; chunk += 1) {
+            const toRead = Math.min(size - state.offset, maxReadBytes);
+            const buffer = Buffer.allocUnsafe(toRead);
+            const count = readSync(fd, buffer, 0, toRead, state.offset);
+            if (count <= 0) break;
+            state.offset += count;
+            const appended = state.partial + state.decoder.write(buffer.subarray(0, count));
+            const end = appended.lastIndexOf('\n');
+            state.partial = boundTranscriptLine(appended.slice(end + 1));
+            if (end !== -1) text += appended.slice(0, end + 1);
+          }
+        } catch { /* The CLI may not have created the transcript yet. */ }
+        finally { try { closeSync(fd); } catch { /* ignore */ } }
+      }
       if (text) {
         const deltas = text.split('\n').flatMap(line => {
           const bounded = boundTranscriptLine(line);

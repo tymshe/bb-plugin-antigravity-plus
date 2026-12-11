@@ -1,5 +1,8 @@
-import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readBoundedRegularFile } from "./runtime-primitives.ts";
+
+const MAX_PLUGIN_METADATA_BYTES = 1024 * 1024;
 
 /**
  * Skill roots of the agy plugins that are enabled for one workspace, read the way agy
@@ -57,14 +60,12 @@ function parseJson(text: string): unknown {
 /** `config.json` `plugins.<dir>.enabled`, keyed by plugin directory name. */
 async function readEnabledOverrides(geminiDir: string): Promise<Map<string, boolean>> {
   const path = join(geminiDir, "config", "config.json");
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-    throw error;
+  const read = readBoundedRegularFile(path, MAX_PLUGIN_METADATA_BYTES, { followSymlinks: true });
+  if (!read.ok) {
+    if (read.reason === "missing") return new Map();
+    throw new Error(`Could not read Antigravity config (${read.reason})`);
   }
-  const config = parseJson(text);
+  const config = parseJson(read.content);
   const plugins = isRecord(config) && isRecord(config.plugins) ? config.plugins : {};
   const overrides = new Map<string, boolean>();
   for (const [dir, entry] of Object.entries(plugins)) {
@@ -82,8 +83,12 @@ async function readManifest(pluginDir: string, base: string | null): Promise<Rec
     // agy matches the manifest name case-insensitively (`Plugin.json`).
     const name = names.find(candidate => candidate.toLowerCase() === "plugin.json");
     if (!name || (await kind(join(dir, name), base)) !== "file") continue;
+    const read = readBoundedRegularFile(join(dir, name), MAX_PLUGIN_METADATA_BYTES, {
+      followSymlinks: base === null,
+    });
+    if (!read.ok) return null;
     try {
-      const manifest = parseJson(await readFile(join(dir, name), "utf8"));
+      const manifest = parseJson(read.content);
       return isRecord(manifest) ? manifest : null;
     } catch {
       return null;

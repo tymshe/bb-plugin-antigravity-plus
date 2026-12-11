@@ -42,42 +42,88 @@ function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
 }
 
+export interface RegularFileHandle {
+  readonly fd: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+}
+
+export type OpenRegularFileResult =
+  | { readonly ok: true; readonly handle: RegularFileHandle }
+  | { readonly ok: false; readonly reason: "missing" | "not-regular-file" | "error" };
+
+/**
+ * Opens a regular file read-only without blocking on POSIX FIFOs or named pipes.
+ * Closes the descriptor immediately and returns `not-regular-file` for directories, sockets,
+ * pipes, or (when `noFollow` is true) symlinks.
+ */
+export function openRegularFileReadOnly(
+  filePath: string,
+  { noFollow = false }: { noFollow?: boolean } = {},
+): OpenRegularFileResult {
+  if (noFollow && typeof fsConstants.O_NOFOLLOW !== "number") {
+    let linkStat;
+    try {
+      linkStat = lstatSync(filePath);
+    } catch (error) {
+      return { ok: false, reason: hasCode(error, "ENOENT") || hasCode(error, "ENOTDIR") ? "missing" : "error" };
+    }
+    if (!linkStat.isFile()) return { ok: false, reason: "not-regular-file" };
+  }
+
+  let flags = fsConstants.O_RDONLY;
+  if (process.platform !== "win32") {
+    if (typeof fsConstants.O_NONBLOCK === "number") flags |= fsConstants.O_NONBLOCK;
+    if (noFollow && typeof fsConstants.O_NOFOLLOW === "number") flags |= fsConstants.O_NOFOLLOW;
+  }
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      closeSync(fd);
+      fd = null;
+      return { ok: false, reason: "not-regular-file" };
+    }
+    return {
+      ok: true,
+      handle: { fd, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs },
+    };
+  } catch (error) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* Best-effort close. */ }
+    }
+    if (hasCode(error, "ENOENT") || hasCode(error, "ENOTDIR")) return { ok: false, reason: "missing" };
+    if (hasCode(error, "ELOOP") || hasCode(error, "EISDIR") || hasCode(error, "ENXIO")) {
+      return { ok: false, reason: "not-regular-file" };
+    }
+    return { ok: false, reason: "error" };
+  }
+}
+
 export type BoundedFileReadResult =
   | { readonly ok: true; readonly content: string }
   | { readonly ok: false; readonly reason: "missing" | "too-large" | "not-regular-file" | "error" };
 
 /**
- * Reads a regular non-symlink UTF-8 file up to `maxBytes` without blocking on FIFOs.
+ * Reads a regular UTF-8 file up to `maxBytes` without blocking on FIFOs.
+ * Rejects symlinks by default unless `followSymlinks: true` is passed explicitly.
  */
-export function readBoundedRegularFile(filePath: string, maxBytes: number): BoundedFileReadResult {
+export function readBoundedRegularFile(
+  filePath: string,
+  maxBytes: number,
+  { followSymlinks = false }: { followSymlinks?: boolean } = {},
+): BoundedFileReadResult {
   if (!Number.isInteger(maxBytes) || maxBytes < 0) {
     throw new RangeError(`maxBytes must be a non-negative integer, received ${String(maxBytes)}`);
   }
-  let linkStat;
+  const opened = openRegularFileReadOnly(filePath, { noFollow: !followSymlinks });
+  if (!opened.ok) return opened;
+  const { fd, size } = opened.handle;
   try {
-    linkStat = lstatSync(filePath);
-  } catch (error) {
-    return { ok: false, reason: hasCode(error, "ENOENT") ? "missing" : "error" };
-  }
-  if (!linkStat.isFile()) return { ok: false, reason: "not-regular-file" };
-  if (linkStat.size > maxBytes) return { ok: false, reason: "too-large" };
-
-  const flags =
-    fsConstants.O_RDONLY |
-    (fsConstants.O_NONBLOCK ?? 0) |
-    (fsConstants.O_NOFOLLOW ?? 0);
-  let fd: number;
-  try {
-    fd = openSync(filePath, flags);
-  } catch (error) {
-    if (hasCode(error, "ENOENT")) return { ok: false, reason: "missing" };
-    if (hasCode(error, "ELOOP")) return { ok: false, reason: "not-regular-file" };
-    return { ok: false, reason: "error" };
-  }
-  try {
-    const fdStat = fstatSync(fd);
-    if (!fdStat.isFile()) return { ok: false, reason: "not-regular-file" };
-    if (fdStat.size > maxBytes) return { ok: false, reason: "too-large" };
+    if (size > maxBytes) return { ok: false, reason: "too-large" };
     const capacity = maxBytes + 1;
     const chunks: Buffer[] = [];
     let total = 0;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -142,6 +142,13 @@ test('persists instructions per session and refuses unsafe session ids as file n
     store.set('failed-rename', 'in memory');
     assert.equal(store.get('failed-rename'), 'in memory');
     assert.deepEqual(readdirSync(dir).sort(), ['abc-123.json', 'failed-rename.json']);
+
+    writeFileSync(join(dir, 'oversized-id.json'), JSON.stringify({ version: 1, instructions: 'x'.repeat(4 * 1024 * 1024 + 64) }));
+    assert.equal(createInstructionStore(dir).get('oversized-id'), undefined, 'oversized instruction file must fail closed');
+    if (process.platform !== 'win32') {
+      execFileSync('mkfifo', [join(dir, 'fifo-id.json')]);
+      assert.equal(createInstructionStore(dir).get('fifo-id'), undefined, 'FIFO instruction file must not hang');
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

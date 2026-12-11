@@ -259,3 +259,28 @@ test('session/replaced persistence errors format defined and omitted reasons cle
   assert.match(withReason.params.reason, /^Account switched\. Could not read or save/);
   bindings.dispose();
 });
+
+test('profile-bindings fails closed on oversized files and POSIX FIFOs without blocking', t => {
+  const { stateDir } = setup(t);
+  mkdirSync(stateDir, { recursive: true });
+  const oversizedPath = join(stateDir, 'oversized-bindings.json');
+  writeFileSync(oversizedPath, `${' '.repeat(1024 * 1024 + 64)}{"version":1,"bindings":[]}`);
+  const oversized = createProfileBindings(oversizedPath);
+  const startReq = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'thread/start',
+    params: { threadId: 'thr-big', options: { providerOptions: { acpLaunchSpec: { args: ['acp'] } } } },
+  };
+  assert.match(oversized.handleRequest(startReq)?.message ?? '', /Could not read or save/);
+  oversized.dispose();
+
+  if (process.platform !== 'win32') {
+    const fifoPath = join(stateDir, 'fifo-bindings.json');
+    execFileSync('mkfifo', [fifoPath]);
+    const fifoBindings = createProfileBindings(fifoPath);
+    assert.match(fifoBindings.handleRequest(startReq)?.message ?? '', /Could not read or save/);
+    assert.equal(fifoBindings.getAppDataDir('any-session'), undefined);
+    fifoBindings.dispose();
+  }
+});

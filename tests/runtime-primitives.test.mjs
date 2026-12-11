@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { atomicWriteFile, BoundedMap, BoundedSet, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
+import { atomicWriteFile, BoundedMap, BoundedSet, openRegularFileReadOnly, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-runtime-'));
@@ -152,9 +152,20 @@ test('readBoundedRegularFile bounds size and rejects symlinks, directories, and 
     const link = join(dir, 'link.txt');
     symlinkSync(file, link);
     assert.deepEqual(readBoundedRegularFile(link, 10), { ok: false, reason: 'not-regular-file' });
+    assert.deepEqual(readBoundedRegularFile(link, 10, { followSymlinks: true }), { ok: true, content: 'hello' });
+
+    const openedNoFollow = openRegularFileReadOnly(link, { noFollow: true });
+    assert.deepEqual(openedNoFollow, { ok: false, reason: 'not-regular-file' });
+    const openedFollow = openRegularFileReadOnly(link, { noFollow: false });
+    assert.equal(openedFollow.ok, true);
+    if (openedFollow.ok) {
+      assert.equal(openedFollow.handle.size, 5);
+      closeSync(openedFollow.handle.fd);
+    }
 
     const fifo = join(dir, 'state.fifo');
     execFileSync('mkfifo', [fifo]);
+    assert.deepEqual(openRegularFileReadOnly(fifo), { ok: false, reason: 'not-regular-file' });
     assert.deepEqual(readBoundedRegularFile(fifo, 1024), { ok: false, reason: 'not-regular-file' });
   }
 });

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -472,4 +473,22 @@ test("orders pre-checkpoint and post-checkpoint usage deltas around auto-compact
   assert.equal(threadDeltaSchema.parse(out[1]).last.totalTokens, 512400);
   assert.equal(threadDeltaSchema.parse(out[6]).last.totalTokens, 41300);
   assert.equal(threadDeltaSchema.parse(out[6]).total.totalTokens, 553700);
+});
+
+test("auto-compaction tracker ignores a POSIX FIFO at transcript.jsonl without blocking", { skip: process.platform === "win32" }, t => {
+  const root = mkdtempSync(join(tmpdir(), "agy-compact-fifo-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  execFileSync("mkfifo", [transcript]);
+
+  const tracker = createAutoCompactionTracker({
+    resolveTranscriptPath: () => transcript,
+  });
+  tracker.handleInboundRequest({ method: "thread/resume", params: { threadId: "thr_fifo", providerThreadId: VALID_UUID } });
+  const msg = {
+    jsonrpc: "2.0",
+    method: "thread/delta",
+    params: { threadId: "thr_fifo", deltas: [{ kind: "turn.boundary", status: "completed" }] },
+  };
+  assert.equal(tracker.processStdoutMessage(msg), false);
 });

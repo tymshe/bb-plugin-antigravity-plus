@@ -3,8 +3,8 @@ import {
   ZERO_TOKEN_USAGE,
   type ThreadEventTokenUsageBreakdown,
 } from "@get-bb/plugin-sdk/provider-bridge";
-import { BoundedSet } from "./runtime-primitives.ts";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { BoundedSet, openRegularFileReadOnly } from "./runtime-primitives.ts";
+import { closeSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveAgyAppDataDir } from "./agy-fork.ts";
@@ -101,17 +101,12 @@ function defaultTranscriptPath(providerThreadId: string, appDataDir: string): st
 }
 
 function fileSizeOrZero(path: string): number {
-  if (!existsSync(path)) return 0;
-  let fd: number | null = null;
+  const opened = openRegularFileReadOnly(path);
+  if (!opened.ok) return 0;
   try {
-    fd = openSync(path, "r");
-    return fstatSync(fd).size;
-  } catch {
-    return 0;
+    return opened.handle.size;
   } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
+    try { closeSync(opened.handle.fd); } catch { /* ignore */ }
   }
 }
 
@@ -339,12 +334,12 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
   } {
     const empty = { checkpoints: [], usageSteps: [] };
     const transcriptPath = state.transcriptPath;
-    if (!transcriptPath || !existsSync(transcriptPath)) return empty;
+    if (!transcriptPath) return empty;
 
-    let fd: number | null = null;
+    const opened = openRegularFileReadOnly(transcriptPath);
+    if (!opened.ok) return empty;
+    const { fd, size } = opened.handle;
     try {
-      fd = openSync(transcriptPath, "r");
-      const size = fstatSync(fd).size;
       if (size < state.offset) {
         state.offset = size;
         return empty;
@@ -398,9 +393,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     } catch {
       return empty;
     } finally {
-      if (fd !== null) {
-        try { closeSync(fd); } catch { /* ignore */ }
-      }
+      try { closeSync(fd); } catch { /* ignore */ }
     }
   }
 

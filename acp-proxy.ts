@@ -64,10 +64,10 @@
  *   (it has no `acp` subcommand) the proxy's "run agy update" explanation leads the error bb shows.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { atomicWriteFile, BoundedMap, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
@@ -282,6 +282,8 @@ function clearPendingInstructions(stateDir: string | undefined, threadId: unknow
   try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
 }
 
+const MAX_INSTRUCTION_FILE_BYTES = 4 * 1024 * 1024;
+
 /** Reads and unlinks staged launch state for this proxy's thread, if present. */
 function consumePendingLaunch(
   stateDir: string | undefined,
@@ -290,16 +292,15 @@ function consumePendingLaunch(
 ): PendingLaunchRecord {
   const file = pendingInstructionsFile(stateDir, threadId);
   if (!file) return {};
-  try {
-    if (!lstatSync(file).isFile()) throw new Error("Invalid pending launch file type");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return {};
+  const read = readBoundedRegularFile(file, MAX_INSTRUCTION_FILE_BYTES);
+  if (!read.ok) {
+    if (read.reason === "missing") return {};
     log("could not read pending launch state; requiring session restore");
     try { unlinkSync(file); } catch { /* Best effort. */ }
     return { requireRestore: true };
   }
   try {
-    const { instructions, requireRestore } = pendingLaunchSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+    const { instructions, requireRestore } = pendingLaunchSchema.parse(JSON.parse(read.content));
     return { instructions: instructions?.trim() ? instructions : undefined, requireRestore };
   } catch {
     log("could not read pending launch state; requiring session restore");
@@ -712,9 +713,10 @@ export function createInstructionStore(
       if (memory.has(sessionId)) return memory.get(sessionId);
       const file = fileFor(sessionId);
       if (!file) return undefined;
+      const read = readBoundedRegularFile(file, MAX_INSTRUCTION_FILE_BYTES);
+      if (!read.ok) return undefined;
       try {
-        if (!lstatSync(file).isFile()) return undefined;
-        const parsed = JSON.parse(readFileSync(file, "utf8"));
+        const parsed = JSON.parse(read.content);
         if (parsed?.version === 1 && typeof parsed.instructions === "string") {
           memory.set(sessionId, parsed.instructions);
           return parsed.instructions;
@@ -756,7 +758,9 @@ export function pruneInstructionStore(dir: string, appDataDir: string, now = Dat
       const stat = lstatSync(file);
       if (!stat.isFile() || now - stat.mtimeMs < minAgeMs) continue;
       if (existsSync(join(conversationsDir, `${sessionId}.db`))) continue;
-      const record = JSON.parse(readFileSync(file, "utf8"));
+      const read = readBoundedRegularFile(file, MAX_INSTRUCTION_FILE_BYTES);
+      if (!read.ok) continue;
+      const record = JSON.parse(read.content);
       if (record?.version !== 1 || record.appDataDir !== appDataDir) continue;
       rmSync(file, { force: true });
       removed.push(sessionId);

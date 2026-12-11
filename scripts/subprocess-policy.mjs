@@ -109,7 +109,7 @@ function decodeQuotedString(raw) {
  * Tokenizes JS/TS source while discarding comments, preserving string/template/regex
  * boundaries, and scanning inside template `${...}` interpolations.
  */
-function tokenize(source) {
+export function tokenize(source) {
   const tokens = [];
   const templateBraceDepths = [];
   let i = 0;

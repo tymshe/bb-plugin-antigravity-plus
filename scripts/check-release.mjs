@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { findSubprocessPolicyViolations } from "./subprocess-policy.mjs";
+import { findFileReadPolicyViolations } from "./file-read-policy.mjs";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -494,6 +495,9 @@ function stripComments(source) {
 for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name))) {
   const rawSource = readUtf8(file);
   for (const violation of findSubprocessPolicyViolations(file, rawSource)) {
+    fail(violation);
+  }
+  for (const violation of findFileReadPolicyViolations(file, rawSource)) {
     fail(violation);
   }
   const source = stripComments(rawSource);

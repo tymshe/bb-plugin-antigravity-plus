@@ -1066,3 +1066,24 @@ test('a named pipe at background-tasks.json does not hang the host or get overwr
   tr.dispose();
   assert.equal(lstatSync(path).isFIFO(), true, 'FIFO state path must not hang or be replaced');
 });
+
+test('polling a FIFO transcript path does not block the host event loop', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'background-fifo-transcript-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logs = join(dir, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const fifoTranscript = join(logs, 'transcript.jsonl');
+  execFileSync('mkfifo', [fifoTranscript]);
+  const received = [];
+  const tr = tracker(t, { pollIntervalMs: 10, onAsyncDeltas: (_, deltas) => received.push(...deltas) });
+  tr.handleToolEventForThread(
+    't',
+    command('fifo-task', {
+      content: `Background command ID: fifo-task\nTask logs are available at: ${join(dir, '.system_generated', 'tasks', 'task.log')}`,
+    }),
+  );
+  await new Promise(r => setTimeout(r, 40));
+  assert.deepEqual(received, []);
+  assert.equal(tr.getActiveTasks('t').length, 1);
+  assert.equal(lstatSync(fifoTranscript).isFIFO(), true);
+});

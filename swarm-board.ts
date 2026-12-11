@@ -1,9 +1,6 @@
 import {
   closeSync,
-  constants,
   existsSync,
-  fstatSync,
-  openSync,
   readSync,
   realpathSync,
   statSync,
@@ -12,7 +9,7 @@ import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgyAppDataDir, resolveAntigravityProfileArgs } from "./agy-fork.ts";
-import { BoundedMap } from "./runtime-primitives.ts";
+import { BoundedMap, openRegularFileReadOnly } from "./runtime-primitives.ts";
 import {
   SWARM_SCREENSHOT_ID_PATTERN,
   emptySwarmBoardSnapshot,
@@ -136,48 +133,19 @@ function readExactBytes(fd: number, size: number, position: number): Buffer {
   return offset === size ? buf : buf.subarray(0, offset);
 }
 
-/**
- * Opens a regular file read-only without blocking on POSIX FIFOs/named pipes.
- * Closes the descriptor immediately and returns null for directories, sockets, or pipes.
- */
-function openRegularFileReadOnly(
-  path: string,
-  options?: { noFollow?: boolean },
-): { fd: number; size: number; mtimeMs: number; ctimeMs: number } | null {
-  let flags = constants.O_RDONLY;
-  if (process.platform !== "win32") {
-    if (typeof constants.O_NONBLOCK === "number") flags |= constants.O_NONBLOCK;
-    if (options?.noFollow && typeof constants.O_NOFOLLOW === "number") flags |= constants.O_NOFOLLOW;
-  }
-  let fd: number | null = null;
-  try {
-    fd = openSync(path, flags);
-    const st = fstatSync(fd);
-    if (!st.isFile()) {
-      closeSync(fd);
-      return null;
-    }
-    return { fd, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
-  } catch {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-    return null;
-  }
-}
-
 /** Reads a JSON file only if its size fits within maxBytes; never tail-slices a JSON object. */
 function readBoundedJsonText(path: string, maxBytes: number): string | null {
   if (!existsSync(path)) return null;
   const opened = openRegularFileReadOnly(path);
-  if (!opened) return null;
+  if (!opened.ok) return null;
+  const { fd, size } = opened.handle;
   try {
-    if (opened.size === 0 || opened.size > maxBytes) return null;
-    return readExactBytes(opened.fd, opened.size, 0).toString("utf8");
+    if (size === 0 || size > maxBytes) return null;
+    return readExactBytes(fd, size, 0).toString("utf8");
   } catch {
     return null;
   } finally {
-    try { closeSync(opened.fd); } catch { /* ignore */ }
+    try { closeSync(fd); } catch { /* ignore */ }
   }
 }
 
@@ -188,24 +156,25 @@ function readBoundedTailLines(
 ): { text: string; tailTruncated: boolean; size: number; mtimeMs: number; ctimeMs: number } | null {
   if (!existsSync(path)) return null;
   const opened = openRegularFileReadOnly(path);
-  if (!opened) return null;
+  if (!opened.ok) return null;
+  const { fd, size, mtimeMs, ctimeMs } = opened.handle;
   try {
-    if (opened.size === 0) {
-      return { text: "", tailTruncated: false, size: 0, mtimeMs: opened.mtimeMs, ctimeMs: opened.ctimeMs };
+    if (size === 0) {
+      return { text: "", tailTruncated: false, size: 0, mtimeMs, ctimeMs };
     }
-    const start = Math.max(0, opened.size - maxBytes);
-    const toRead = opened.size - start;
-    let text = readExactBytes(opened.fd, toRead, start).toString("utf8");
+    const start = Math.max(0, size - maxBytes);
+    const toRead = size - start;
+    let text = readExactBytes(fd, toRead, start).toString("utf8");
     const tailTruncated = start > 0;
     if (tailTruncated) {
       const firstNewline = text.indexOf("\n");
       text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
     }
-    return { text, tailTruncated, size: opened.size, mtimeMs: opened.mtimeMs, ctimeMs: opened.ctimeMs };
+    return { text, tailTruncated, size, mtimeMs, ctimeMs };
   } catch {
     return null;
   } finally {
-    try { closeSync(opened.fd); } catch { /* ignore */ }
+    try { closeSync(fd); } catch { /* ignore */ }
   }
 }
 
@@ -747,17 +716,18 @@ export function readSwarmWorkerConversationIds(
   }
 
   const opened = openRegularFileReadOnly(membersPath);
-  if (!opened) return EMPTY_WORKER_IDS;
+  if (!opened.ok) return EMPTY_WORKER_IDS;
+  const { fd, size, mtimeMs, ctimeMs } = opened.handle;
   let rawText: string | null = null;
   try {
     const maxBytes = options?.maxFileBytes ?? MAX_JSON_FILE_BYTES;
-    if (opened.size > 0 && opened.size <= maxBytes) {
-      rawText = readExactBytes(opened.fd, opened.size, 0).toString("utf8");
+    if (size > 0 && size <= maxBytes) {
+      rawText = readExactBytes(fd, size, 0).toString("utf8");
     }
   } catch {
     rawText = null;
   } finally {
-    try { closeSync(opened.fd); } catch { /* ignore */ }
+    try { closeSync(fd); } catch { /* ignore */ }
   }
 
   const parsed = parseMembers(parseJsonObject(rawText));
@@ -770,9 +740,9 @@ export function readSwarmWorkerConversationIds(
     if (lower !== coordLower) ids.add(lower);
   }
   workerIdsCache.set(membersPath, {
-    size: opened.size,
-    mtimeMs: opened.mtimeMs,
-    ctimeMs: opened.ctimeMs,
+    size,
+    mtimeMs,
+    ctimeMs,
     workerIds: ids,
   });
   return ids;
@@ -969,15 +939,16 @@ export function readSwarmScreenshot(
   }
 
   const opened = openRegularFileReadOnly(resolvedTarget, { noFollow: true });
-  if (!opened) {
+  if (!opened.ok) {
     return { found: false, dataUrl: null, error: "Screenshot target is not a regular file" };
   }
+  const { fd, size } = opened.handle;
   try {
-    if (opened.size === 0 || opened.size > MAX_SCREENSHOT_BYTES) {
+    if (size === 0 || size > MAX_SCREENSHOT_BYTES) {
       return { found: false, dataUrl: null, error: "Screenshot exceeds size limit" };
     }
-    const buf = readExactBytes(opened.fd, opened.size, 0);
-    if (buf.byteLength !== opened.size || !matchesImageMagic(buf, mimeType)) {
+    const buf = readExactBytes(fd, size, 0);
+    if (buf.byteLength !== size || !matchesImageMagic(buf, mimeType)) {
       return { found: false, dataUrl: null, error: "File does not match expected image format" };
     }
     return {
@@ -988,6 +959,6 @@ export function readSwarmScreenshot(
   } catch {
     return { found: false, dataUrl: null, error: "Failed to read screenshot" };
   } finally {
-    try { closeSync(opened.fd); } catch { /* ignore */ }
+    try { closeSync(fd); } catch { /* ignore */ }
   }
 }

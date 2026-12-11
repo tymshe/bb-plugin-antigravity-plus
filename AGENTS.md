@@ -21,11 +21,16 @@ resumes, forks, changes accounts, or shuts down.
 
 ## Code ownership
 
-- `runtime-primitives.ts` owns atomic writes, bounded regular-file reads
-  (`readBoundedRegularFile`, rejecting symlinks and FIFOs without blocking),
+- `runtime-primitives.ts` owns atomic writes, non-blocking regular-file opens
+  and bounded reads (`openRegularFileReadOnly` and `readBoundedRegularFile`,
+  rejecting FIFOs, directories, and by default symlinks without blocking),
   locks, subprocess environment sanitization, newline-only stream framing
   (`readNewlineLines`, preserving `U+2028`/`U+2029`), and bounded collections.
-  It imports only Node modules.
+  It imports only Node modules. Root runtime modules outside
+  `runtime-primitives.ts` (except `cli.ts`'s narrow `readFileSync` allowlist for
+  bundle copying) must not call raw `readFileSync`, `readFile`, `openSync`,
+  `open` (from `node:fs*`), or `createReadStream` (enforced by
+  `scripts/file-read-policy.mjs`).
 - `subagents.ts` owns the unified per-thread approval and subagent policy
   state (`ApprovalMode` discriminated union including `restricted-full` for
   Full access with `subagentsDisabled`), rejects queued `turn/steer` policy
@@ -36,17 +41,22 @@ resumes, forks, changes accounts, or shuts down.
   then stages the launch before forwarding to the SDK. Roll back pending
   admission, auth state, and per-thread policy if forwarding throws.
 - Keep outbound order as `profileBindings`, `settlePendingPolicyCommit`,
-  `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
-  `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`, and
-  `autoCompactionTracker`. Running `profileBindings` before settling policy
-  commits and `sessionInstructions` ensures a reply rewritten into
-  `STATE_ERROR` or `MISMATCH` rolls back `ThreadPolicy` and does not commit
-  `liveThreads` or drop `releasedThreads` before BB retries. Rejected async
-  SDK replies (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`,
-  `thread/stop`, `thread/discard`) restore the prior `ThreadPolicy`. The
-  `ThreadLifecycle` registry handles teardown. The SDK pairs worker identity
-  and reset when it opens a session, so the staged settings belong to that new
-  worker.
+  `pendingThreadTeardowns`, `sessionInstructions`,
+  `recordNativeModes`/`presentModeControlMessage`, then `backgroundTasks`,
+  `closeOpenAssistantStream`, `quotaLimits`, and `autoCompactionTracker`.
+  Running `profileBindings` before settling policy commits and
+  `sessionInstructions` ensures a reply rewritten into `STATE_ERROR` or
+  `MISMATCH` rolls back `ThreadPolicy` and does not commit `liveThreads` or
+  drop `releasedThreads` before BB retries. Rejected async SDK replies
+  (`thread/start`, `thread/resume`, `thread/fork`, `turn/start`) restore the
+  prior `ThreadPolicy` (including `sandboxEscapeByThread`), while request-form
+  `thread/stop` and `thread/discard` defer coordinator teardown until a
+  non-error SDK reply arrives (notification-form messages with no `id` release
+  immediately). Opening `thread/identity` markers are tracked per thread in
+  `openingIdentityThreads` so interleaved multi-thread stdout frames never
+  trigger premature `onSessionEnded` teardown. The `ThreadLifecycle` registry
+  handles teardown. The SDK pairs worker identity and reset when it opens a
+  session, so the staged settings belong to that new worker.
 - `background-tasks.ts` bounds `background-tasks.json` reads and writes to
   1 MiB through `readBoundedRegularFile`, bounds queued `pendingWrites` to 512
   entries (`BoundedMap`, evicting the oldest write if disk stays persistently

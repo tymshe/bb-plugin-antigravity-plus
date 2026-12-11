@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { resolveAntigravityLaunchProfile } from "./cli.ts";
-import { atomicWriteFile, defaultPluginDataDir, withFileLock } from "./runtime-primitives.ts";
+import { atomicWriteFile, defaultPluginDataDir, readBoundedRegularFile, withFileLock } from "./runtime-primitives.ts";
+
+const MAX_PROFILE_BINDINGS_BYTES = 1024 * 1024;
 
 const MISMATCH = "The Antigravity profile changed for this session. Restore its original Gemini and app data directories before retrying.";
 const STATE_ERROR = "Could not read or save the Antigravity profile binding. Check the plugin state directory and retry.";
@@ -39,17 +40,13 @@ export function defaultProfileBindingsPath(): string {
   return join(defaultPluginDataDir(), "profile-bindings.json");
 }
 
-function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
 function readBindings(path: string): Binding[] {
-  try {
-    return stateSchema.parse(JSON.parse(readFileSync(path, "utf8"))).bindings;
-  } catch (error) {
-    if (isMissing(error)) return [];
-    throw error;
+  const result = readBoundedRegularFile(path, MAX_PROFILE_BINDINGS_BYTES);
+  if (!result.ok) {
+    if (result.reason === "missing") return [];
+    throw new Error(`Could not read Antigravity profile bindings (${result.reason})`);
   }
+  return stateSchema.parse(JSON.parse(result.content)).bindings;
 }
 
 function updateBindings(path: string, update: (bindings: Binding[]) => boolean): void {

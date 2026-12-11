@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -243,4 +244,38 @@ test('host resolveNativeRoots follows BB_ANTIGRAVITY_GEMINI_DIR and answers the 
   process.env.BB_ANTIGRAVITY_GEMINI_DIR = custom;
   const fromEnv = output.parse(await hostEntry.handlers.resolveNativeRoots({ cwd: null, providerId: 'antigravity-plus' }, {}));
   assert.deepEqual(fromEnv.skills.map(entry => [entry.path, entry.shape]), [[join(customPlugin, 'one'), 'skill']]);
+});
+
+test('oversized workspace manifests and POSIX FIFOs are skipped without OOM or blocking', async t => {
+  const root = tempRoot(t);
+  const { geminiDir, appDataDir } = profile(root);
+  const cwd = join(root, 'repo');
+  mkdirSync(join(cwd, '.git'), { recursive: true });
+
+  const hugeDir = join(cwd, '.agents', 'plugins', 'huge');
+  write(join(hugeDir, 'plugin.json'), `{"name":"huge","pad":"${'x'.repeat(1024 * 1024 + 64)}"}`);
+  skill(join(hugeDir, 'skills', 'never'));
+
+  const okDir = plugin(join(cwd, '.agents', 'plugins', 'ok'));
+  skill(join(okDir, 'skills', 'good'));
+
+  if (process.platform !== 'win32') {
+    const fifoDir = join(cwd, '.agents', 'plugins', 'fifo-plugin');
+    mkdirSync(fifoDir, { recursive: true });
+    execFileSync('mkfifo', [join(fifoDir, 'plugin.json')]);
+    skill(join(fifoDir, 'skills', 'never-fifo'));
+  }
+
+  const roots = await resolveAgyPluginSkillRoots({ cwd, geminiDir, appDataDir });
+  assert.deepEqual(paths(roots), [{ path: join(okDir, 'skills'), origin: 'project', shape: 'skills' }]);
+
+  if (process.platform !== 'win32') {
+    const fifoGeminiDir = join(root, 'fifo-gemini');
+    mkdirSync(join(fifoGeminiDir, 'config'), { recursive: true });
+    execFileSync('mkfifo', [join(fifoGeminiDir, 'config', 'config.json')]);
+    await assert.rejects(
+      () => resolveAgyPluginSkillRoots({ cwd: null, geminiDir: fifoGeminiDir, appDataDir }),
+      /Could not read Antigravity config/,
+    );
+  }
 });
