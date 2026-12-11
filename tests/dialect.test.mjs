@@ -1408,3 +1408,193 @@ test('swarm_worker_result classifies into collapsed native tool cards with read 
 test('antigravityAcpDialect enables deferBridgeTools to stay within agy MCP tool budgets', () => {
   assert.equal(antigravityAcpDialect.deferBridgeTools, true);
 });
+
+test('call_mcp_tool unwraps deferred bb-bridge bb_call_tool and bb_search_tools calls with surrogate-safe preview sanitization', () => {
+  const objectCall = classifyToolCall({
+    toolCallId: 'bb_1',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool bb_call_tool',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'thread_history_search', arguments: { query: 'test', limit: 2 } },
+    },
+  });
+  assert.equal(objectCall.tool, 'thread_history_search');
+  assert.deepEqual(deltaItemShapeSchema.parse(objectCall.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'thread_history_search',
+    args: { query: 'test', limit: 2 },
+  });
+  const objectPres = deltaPresentationSchema.parse(objectCall.presentation);
+  assert.deepEqual(objectPres.label, {
+    pending: 'Running thread_history_search',
+    completed: 'Ran thread_history_search',
+  });
+  assert.equal(objectPres.icon.glyph, 'Toolbox');
+
+  // Encoded inner `arguments` JSON string and encoded outer `Arguments` JSON string both unwrap cleanly.
+  const encodedInner = classifyToolCall({
+    toolCallId: 'bb_2',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'brain_show', arguments: '{"path":"projects/demo/project.md"}' },
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(encodedInner.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'brain_show',
+    args: { path: 'projects/demo/project.md' },
+  });
+
+  const encodedOuter = classifyToolCall({
+    toolCallId: 'bb_3',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: JSON.stringify({ name: 'brain_show', arguments: { path: 'notes/a.md' } }),
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(encodedOuter.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'brain_show',
+    args: { path: 'notes/a.md' },
+  });
+
+  // Omitted inner `arguments` defaults to {}.
+  const omittedArgs = classifyToolCall({
+    toolCallId: 'bb_4',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'list_hosts' },
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(omittedArgs.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'list_hosts',
+    args: {},
+  });
+
+  // Oversized inner arguments still unwrap to the actual tool, scrub deeply nested data:image URLs,
+  // and never split a UTF-16 surrogate pair across the 64 KiB boundary.
+  let deep = { img: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' };
+  for (let i = 0; i < 20; i++) deep = { nested: deep };
+  const deepScrubbed = classifyToolCall({
+    toolCallId: 'bb_5',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'upload_note', arguments: deep },
+    },
+  });
+  assert.equal(JSON.stringify(deltaItemShapeSchema.parse(deepScrubbed.item).args).includes('data:image/'), false);
+  assert.match(JSON.stringify(deltaItemShapeSchema.parse(deepScrubbed.item).args), /\[image\]/);
+
+  const prefixLen = 64 * 1024 - '{"text":"'.length - 1;
+  const surrogatePayload = `${'a'.repeat(prefixLen)}😀${'b'.repeat(40)}`;
+  const surrogateCall = classifyToolCall({
+    toolCallId: 'bb_6',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: {
+        name: 'upload_note',
+        arguments: { text: surrogatePayload },
+      },
+    },
+  });
+  const surrogateItem = deltaItemShapeSchema.parse(surrogateCall.item);
+  assert.equal(surrogateItem.server, 'bb');
+  assert.equal(surrogateItem.tool, 'upload_note');
+  const [head, suffix] = surrogateItem.args.truncated.split('\n…[');
+  assert.equal(head.length, 64 * 1024 - 1, 'trailing high surrogate at the 64 KiB boundary must be dropped');
+  assert.equal(/[\uD800-\uDBFF]$/.test(head), false);
+  assert.match(suffix, /^44 more characters truncated\]$/);
+
+  // Failed deferred bb_call_tool retains item.error on the unwrapped card.
+  const failedDeferred = classifyToolCall({
+    toolCallId: 'bb_7',
+    sessionUpdate: 'tool_call_update',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    status: 'failed',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_call_tool',
+      Arguments: { name: 'brain_show', arguments: { path: 'missing.md' } },
+    },
+    content: [{ type: 'content', content: { type: 'text', text: 'Record not found' } }],
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(failedDeferred.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'brain_show',
+    args: { path: 'missing.md' },
+    error: 'Record not found',
+  });
+
+  // Malformed inner arguments, blank name, or non-bb-bridge server stay generic MCP cards.
+  for (const rawInput of [
+    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: 42 } },
+    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: '{bad' } },
+    { ServerName: 'bb-bridge', ToolName: 'bb_call_tool', Arguments: { name: '   ', arguments: {} } },
+    { ServerName: 'other-srv', ToolName: 'bb_call_tool', Arguments: { name: 'brain_show', arguments: {} } },
+  ]) {
+    const generic = classifyToolCall({
+      toolCallId: 'bb_invalid',
+      sessionUpdate: 'tool_call',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput,
+    });
+    const item = deltaItemShapeSchema.parse(generic.item);
+    assert.equal(item.tool, 'bb_call_tool');
+    assert.equal(item.server, rawInput.ServerName);
+  }
+
+  // bb_search_tools on bb-bridge renders with Search icon and Searching bb tools label.
+  const searchCall = classifyToolCall({
+    toolCallId: 'bb_8',
+    sessionUpdate: 'tool_call',
+    name: 'call_mcp_tool',
+    kind: 'execute',
+    title: 'MCP Tool bb_search_tools',
+    rawInput: {
+      ServerName: 'bb-bridge',
+      ToolName: 'bb_search_tools',
+      Arguments: { query: 'brain' },
+    },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(searchCall.item), {
+    type: 'tool',
+    server: 'bb',
+    tool: 'bb_search_tools',
+    args: { query: 'brain' },
+  });
+  const searchPres = deltaPresentationSchema.parse(searchCall.presentation);
+  assert.deepEqual(searchPres.label, { pending: 'Searching bb tools', completed: 'Searched bb tools' });
+  assert.equal(searchPres.icon.glyph, 'Search');
+});

@@ -2358,3 +2358,89 @@ test('runAgyAcpProxy preserves Unicode line and paragraph separators (U+2028, U+
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const [label, wrapper] of [
+  ['object arguments with oversized image preview', 'object'],
+  ['JSON-encoded inner arguments', 'encoded_inner'],
+  ['JSON-encoded outer Arguments', 'encoded_outer'],
+  ['omitted inner arguments', 'omitted'],
+]) {
+  test(`real bb-bridge --mcp-stdio discovers and displays deferred BB tools (${label})`, { skip: process.platform === 'win32', timeout: 30_000 }, async t => {
+    const agent = fileURLToPath(new URL('./fake-acp-deferred-tool.mjs', import.meta.url));
+    const { root, env } = setupFakeAgy(t, agent);
+    const dataDir = join(root, 'bridge-data');
+
+    await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, FAKE_AGY_DEFERRED_WRAPPER: wrapper }, async ({ call, reply, messages, waitFor }) => {
+      const base = sessionParams(root, `thr_deferred_${wrapper}`);
+      const started = await call('thread/start', {
+        ...base,
+        dynamicTools: [
+          { name: 'visible_tool', description: 'Always listed tool.', inputSchema: { type: 'object', properties: {} }, alwaysListed: true },
+          {
+            name: 'weather_probe',
+            description: 'Read synthetic weather for a city.',
+            inputSchema: { type: 'object', properties: { city: { type: 'string' } } },
+          },
+        ],
+        options: { ...base.options, envVars: { BB_THREAD_ID: base.threadId }, instructions: 'Report weather.' },
+      });
+      const sessionId = started.result?.providerThreadId;
+      assert.ok(sessionId);
+
+      const from = messages.length;
+      const turn = await call('turn/start', {
+        ...base,
+        providerThreadId: sessionId,
+        clientRequestId: 'creq_23456789de',
+        input: [{ type: 'text', text: 'Check weather' }],
+        options: { ...base.options, envVars: { BB_THREAD_ID: base.threadId } },
+      });
+      assert.ok(turn.result, JSON.stringify(turn));
+
+      const toolCallReq = await waitFor(m => messages.indexOf(m) >= from && m.method === 'item/tool/call');
+      assert.equal(toolCallReq.params.tool, 'weather_probe');
+      const expectedArgs = wrapper === 'omitted'
+        ? {}
+        : wrapper === 'object'
+          ? { city: 'Sample City', details: ['Preview data:image/png;base64,c3ludGhldGlj', 'x'.repeat(70 * 1024)] }
+          : { city: 'Sample City' };
+      assert.deepEqual(
+        toolCallReq.params.arguments,
+        expectedArgs,
+        'invoked BB tool must receive the full unscrubbed, untruncated original arguments',
+      );
+      reply(toolCallReq.id, { success: true, contentItems: [{ type: 'inputText', text: 'Sunny 22C' }] });
+
+      await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      const deltas = messages.slice(from)
+        .filter(m => m.method === 'thread/delta')
+        .flatMap(m => m.params?.deltas ?? []);
+
+      const searchDelta = deltas.find(d => d.kind === 'item.close' && d.item?.tool === 'bb_search_tools');
+      assert.equal(searchDelta?.item?.server, 'bb');
+      assert.equal(searchDelta?.presentation?.icon?.glyph, 'Search');
+      assert.equal(searchDelta?.presentation?.label?.completed, 'Searched bb tools');
+
+      const weatherDeltas = deltas.filter(d => (d.kind === 'item.open' || d.kind === 'item.close') && d.item?.tool === 'weather_probe');
+      assert.ok(weatherDeltas.length >= 2, JSON.stringify(deltas));
+      for (const delta of weatherDeltas) {
+        assert.equal(delta.item.server, 'bb');
+        assert.equal(delta.presentation?.label?.completed, 'Ran weather_probe');
+        if (wrapper === 'object') {
+          assert.equal(JSON.stringify(delta.item.args).includes('data:image/'), false, 'timeline must scrub inline image data URLs');
+          assert.match(delta.item.args.truncated.slice(0, 200), /Sample City.*Preview \[image\]/s);
+          const [preview, marker] = delta.item.args.truncated.split('\n…[');
+          assert.equal(preview.length, 64 * 1024);
+          assert.match(marker, /^[\d,]+ more characters truncated\]$/);
+        } else {
+          assert.deepEqual(delta.item.args, expectedArgs);
+        }
+      }
+      const replyText = deltas
+        .filter(d => d.kind === 'item.textDelta' && d.channel === 'agentMessage')
+        .map(d => d.text)
+        .join('');
+      assert.equal(replyText, 'Sunny 22C');
+    });
+  });
+}

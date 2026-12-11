@@ -1,5 +1,6 @@
 import {
   experimental_planStepsPresentation,
+  experimental_toolPresentation,
   type DeltaItemShape,
   type DeltaPresentation,
   type ThreadEventPlanStep,
@@ -261,42 +262,73 @@ function scrubInlineImageDataUrls(text: string): string {
   return text.replace(INLINE_IMAGE_DATA_URL_PATTERN, "[image]");
 }
 
-function scrubToolPayloadValue(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") return scrubInlineImageDataUrls(value);
-  if (depth >= 16 || value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((entry) => scrubToolPayloadValue(entry, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = scrubToolPayloadValue(entry, depth + 1);
-  }
-  return out;
-}
-
 function truncateToolText(text: string): string {
   if (text.length <= MCP_TOOL_PAYLOAD_MAX_CHARS) return text;
-  const removed = text.length - MCP_TOOL_PAYLOAD_MAX_CHARS;
-  return `${text.slice(0, MCP_TOOL_PAYLOAD_MAX_CHARS)}\n…[${removed.toLocaleString("en-US")} more characters truncated]`;
+  const head = text.slice(0, MCP_TOOL_PAYLOAD_MAX_CHARS).replace(/[\uD800-\uDBFF]$/u, "");
+  const removed = text.length - head.length;
+  return `${head}\n…[${removed.toLocaleString("en-US")} more characters truncated]`;
 }
 
 function boundMcpToolArgs(value: unknown): unknown {
   if (value === undefined) return undefined;
-  const scrubbed = scrubToolPayloadValue(value);
+  if (typeof value === "string") {
+    return truncateToolText(scrubInlineImageDataUrls(value));
+  }
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(scrubbed);
+    serialized = JSON.stringify(value, (_key, entry: unknown) =>
+      typeof entry === "string" ? scrubInlineImageDataUrls(entry) : entry,
+    );
   } catch {
     return undefined;
   }
   if (serialized === undefined) return undefined;
-  if (serialized.length <= MCP_TOOL_PAYLOAD_MAX_CHARS) return scrubbed;
-  const truncated = truncateToolText(typeof scrubbed === "string" ? scrubbed : serialized);
-  return typeof scrubbed === "string" ? truncated : { truncated };
+  if (serialized.length <= MCP_TOOL_PAYLOAD_MAX_CHARS) {
+    return JSON.parse(serialized);
+  }
+  return { truncated: truncateToolText(serialized) };
 }
 
-interface ParsedMcpToolCall {
-  server?: string;
-  tool: string;
-  args?: unknown;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+type ParsedMcpToolCall =
+  | {
+      kind: "deferred_bb_call";
+      tool: string;
+      args?: unknown;
+    }
+  | {
+      kind: "deferred_bb_search";
+      args?: unknown;
+    }
+  | {
+      kind: "mcp_tool";
+      server?: string;
+      tool: string;
+      args?: unknown;
+    };
+
+function unwrapDeferredBbCall(rawArgs: unknown): { tool: string; args: Record<string, unknown> } | null {
+  if (!isPlainRecord(rawArgs)) return null;
+  if (typeof rawArgs.name !== "string" || rawArgs.name.trim().length === 0) return null;
+  const tool = rawArgs.name.trim();
+  const rawInner = rawArgs.arguments;
+  if (rawInner === undefined) {
+    return { tool, args: {} };
+  }
+  if (typeof rawInner === "string") {
+    const trimmed = rawInner.trim();
+    if (trimmed.length === 0) return { tool, args: {} };
+    try {
+      const decoded: unknown = JSON.parse(trimmed);
+      return isPlainRecord(decoded) ? { tool, args: decoded } : null;
+    } catch {
+      return null;
+    }
+  }
+  return isPlainRecord(rawInner) ? { tool, args: rawInner } : null;
 }
 
 function parseCallMcpToolInput(
@@ -317,28 +349,49 @@ function parseCallMcpToolInput(
       : undefined;
   const tool = rawToolName || titleMatch || "call_mcp_tool";
 
-  let args: unknown;
+  let rawArgs: unknown;
   if (rawInput.Arguments !== undefined && rawInput.Arguments !== null) {
     if (typeof rawInput.Arguments === "string") {
       const trimmedArgs = rawInput.Arguments.trim();
       if (trimmedArgs.length > 0) {
         try {
           const decoded: unknown = JSON.parse(trimmedArgs);
-          if (decoded !== null) args = decoded;
+          if (decoded !== null) rawArgs = decoded;
         } catch {
-          args = rawInput.Arguments;
+          rawArgs = rawInput.Arguments;
         }
       }
     } else {
-      args = rawInput.Arguments;
+      rawArgs = rawInput.Arguments;
     }
   } else if (server === undefined && rawToolName === undefined && Object.keys(rawInput).length > 0) {
-    args = rawInput;
+    rawArgs = rawInput;
   }
 
-  const boundedArgs = boundMcpToolArgs(args);
+  if (server === "bb-bridge" && rawToolName === "bb_call_tool") {
+    const unwrapped = unwrapDeferredBbCall(rawArgs);
+    if (unwrapped !== null) {
+      const boundedArgs = boundMcpToolArgs(unwrapped.args);
+      return {
+        kind: "deferred_bb_call",
+        tool: unwrapped.tool,
+        ...(boundedArgs !== undefined ? { args: boundedArgs } : {}),
+      };
+    }
+  }
+
+  if (server === "bb-bridge" && rawToolName === "bb_search_tools") {
+    const boundedArgs = boundMcpToolArgs(rawArgs ?? {});
+    return {
+      kind: "deferred_bb_search",
+      ...(boundedArgs !== undefined ? { args: boundedArgs } : {}),
+    };
+  }
+
+  const boundedArgs = boundMcpToolArgs(rawArgs);
 
   return {
+    kind: "mcp_tool",
     ...(server !== undefined ? { server } : {}),
     tool,
     ...(boundedArgs !== undefined ? { args: boundedArgs } : {}),
@@ -1485,43 +1538,85 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
 
     case "call_mcp_tool": {
       const parsed = parseCallMcpToolInput(rawInput, event.title);
-      const rawCardTitle =
-        parsed.server && parsed.tool !== "call_mcp_tool"
-          ? `${parsed.server} / ${parsed.tool}`
-          : parsed.tool !== "call_mcp_tool"
-            ? parsed.tool
-            : parsed.server;
-      const singleLineTitle = rawCardTitle?.replace(/\s+/g, " ").trim();
-      const cardTitle =
-        singleLineTitle && singleLineTitle.length > PRESENTATION_TITLE_MAX_LENGTH
-          ? `${singleLineTitle.slice(0, PRESENTATION_TITLE_MAX_LENGTH - 3)}...`
-          : singleLineTitle || undefined;
-
-      const presentation: DialectPresentation = {
-        label: { pending: "Calling MCP tool", completed: "Called MCP tool" },
-        icon: { glyph: "Toolbox" },
-        ...(cardTitle ? { title: cardTitle } : {}),
-      };
-
       const failedText =
         event.status === "failed"
           ? extractEventOutputText(event).trim()
           : "";
       const error = failedText ? truncateToolText(scrubInlineImageDataUrls(failedText)) : undefined;
 
-      return {
-        kind: "tool_use",
-        tool: parsed.tool,
-        detail: cardTitle ?? null,
-        presentation,
-        item: {
-          type: "tool",
-          tool: parsed.tool,
-          ...(parsed.server !== undefined ? { server: parsed.server } : {}),
-          ...(parsed.args !== undefined ? { args: parsed.args } : {}),
-          ...(error !== undefined ? { error } : {}),
-        },
-      };
+      switch (parsed.kind) {
+        case "deferred_bb_call":
+          return {
+            kind: "tool_use",
+            tool: parsed.tool,
+            detail: parsed.tool,
+            presentation: experimental_toolPresentation(parsed.tool),
+            item: {
+              type: "tool",
+              tool: parsed.tool,
+              server: "bb",
+              ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+              ...(error !== undefined ? { error } : {}),
+            },
+          };
+
+        case "deferred_bb_search":
+          return {
+            kind: "tool_use",
+            tool: "bb_search_tools",
+            detail: "bb_search_tools",
+            presentation: {
+              label: { pending: "Searching bb tools", completed: "Searched bb tools" },
+              icon: { glyph: "Search" },
+            },
+            item: {
+              type: "tool",
+              tool: "bb_search_tools",
+              server: "bb",
+              ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+              ...(error !== undefined ? { error } : {}),
+            },
+          };
+
+        case "mcp_tool": {
+          const rawCardTitle =
+            parsed.server && parsed.tool !== "call_mcp_tool"
+              ? `${parsed.server} / ${parsed.tool}`
+              : parsed.tool !== "call_mcp_tool"
+                ? parsed.tool
+                : parsed.server;
+          const singleLineTitle = rawCardTitle?.replace(/\s+/g, " ").trim();
+          const cardTitle =
+            singleLineTitle && singleLineTitle.length > PRESENTATION_TITLE_MAX_LENGTH
+              ? `${singleLineTitle.slice(0, PRESENTATION_TITLE_MAX_LENGTH - 3)}...`
+              : singleLineTitle || undefined;
+
+          const presentation: DialectPresentation = {
+            label: { pending: "Calling MCP tool", completed: "Called MCP tool" },
+            icon: { glyph: "Toolbox" },
+            ...(cardTitle ? { title: cardTitle } : {}),
+          };
+
+          return {
+            kind: "tool_use",
+            tool: parsed.tool,
+            detail: cardTitle ?? null,
+            presentation,
+            item: {
+              type: "tool",
+              tool: parsed.tool,
+              ...(parsed.server !== undefined ? { server: parsed.server } : {}),
+              ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+              ...(error !== undefined ? { error } : {}),
+            },
+          };
+        }
+
+        default: {
+          const _exhaustive: never = parsed;
+          return _exhaustive;
+        }
+      }
     }
 
     default:
