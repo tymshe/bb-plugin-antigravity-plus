@@ -69,9 +69,14 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import {
+  BB_ANTIGRAVITY_PROJECT_DIR_ENV,
+  BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV,
+  assignAgyConversationProject,
   cleanupEphemeralDiscoverySession,
+  openAgyProject,
   forkAgyConversation,
   resolveAgyAppDataDir,
+  resolveAgyProfile,
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
@@ -818,7 +823,7 @@ const isRequest = (m: Json) => typeof m.method === "string" && m.id !== undefine
 const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && ("result" in m || "error" in m);
 
 interface SessionContext { cwd: unknown; mcpServers: unknown }
-interface NewSessionContext extends SessionContext { instructions?: string; isFork?: boolean }
+interface NewSessionContext { params: Json; projectId?: string; instructions?: string; isFork?: boolean }
 
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
@@ -843,6 +848,11 @@ export interface AgyAcpProxyOptions {
   fork?(sourceSessionId: string): string;
   /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
   syncWorkspace?(sessionId: string, cwd: string): void;
+  project?: {
+    /** Antigravity project of the thread, or `undefined` for the default one. Throws when it is unknown. */
+    find(): string | undefined;
+    assign(sessionId: string, projectId: string | undefined): boolean;
+  };
   /** Removes a verified zero-step ephemeral discovery session created during `model/list`. */
   deleteEphemeralSession?(sessionId: string): boolean;
   log?(message: string): void;
@@ -862,6 +872,7 @@ export class AgyAcpProxy {
   private launchInstructions: string | undefined;
   private readonly requireRestore: boolean;
   private restoreFailedMessage: string | undefined;
+  private projectFailedMessage: string | undefined;
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
   private readonly promptRequests = new Map<unknown, string | undefined>();
   private readonly internal = new Map<string, (response: Json) => void>();
@@ -870,6 +881,8 @@ export class AgyAcpProxy {
   private readonly swarmBoardCursors = new Map<string, number>();
   private readonly activeSwarmSessions = new Set<string>();
   private readonly swarmToolDecisions = new Map<string, BoundedMap<string, "drop" | "forward">>();
+  /** Agent messages for sessions whose `session/new` or `session/fork` reply is held back while the project is assigned. */
+  private readonly openingSessions = new Map<string, string[]>();
   private readonly queue: string[] = [];
   private blocked = 0;
   private followUpBlocked = 0;
@@ -906,34 +919,47 @@ export class AgyAcpProxy {
           if (this.options.fork || this.options.deleteEphemeralSession) this.initializeRequests.add(message.id);
           break;
         case "session/new":
-          if (this.requireRestore) {
-            const detail = this.restoreFailedMessage ?? "session restore did not succeed";
+          if (this.requireRestore || this.projectFailedMessage !== undefined) {
+            const detail = this.projectFailedMessage ?? this.restoreFailedMessage ?? "session restore did not succeed";
+            const [cause, advice] = this.requireRestore
+              ? [" after auth reload", "Retry or switch back to the original account."]
+              : ["", "Retry."];
             this.options.toClient(JSON.stringify({
               jsonrpc: "2.0",
               id: message.id,
               error: {
                 code: -32000,
-                message: `Could not restore the existing Antigravity conversation after auth reload (${detail}). Refusing to start an empty session so your history is preserved. Retry or switch back to the original account.`,
+                message: `Could not restore the existing Antigravity conversation${cause} (${detail}). Refusing to start an empty session so your history is preserved. ${advice}`,
               },
             }));
             return;
           }
-          this.newSessionRequests.set(message.id, {
-            cwd: params.cwd,
-            mcpServers: params.mcpServers,
-            instructions: readSystemPromptAppend(params._meta),
-          });
+          try {
+            this.newSessionRequests.set(message.id, {
+              params,
+              projectId: this.options.project?.find(),
+              instructions: readSystemPromptAppend(params._meta),
+            });
+          } catch (error) {
+            return this.rejectRequest(message, error);
+          }
           break;
         case "session/fork": {
           this.disqualifyEphemeralSession();
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
+          let projectId: string | undefined;
+          try {
+            projectId = this.options.project?.find();
+          } catch (error) {
+            return this.rejectRequest(message, error);
+          }
           const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
           const explicit = readSystemPromptAppend(params._meta);
           const fresh = this.takeLaunchInstructions();
           const instructions = explicit ?? fresh ?? (sourceId ? this.options.store.get(sourceId) : undefined);
           this.newSessionRequests.set(message.id, {
-            cwd: params.cwd,
-            mcpServers: params.mcpServers,
+            params,
+            projectId,
             instructions,
             isFork: true,
           });
@@ -958,6 +984,14 @@ export class AgyAcpProxy {
           if (typeof params.sessionId === "string") {
             this.seedSwarmBoardCursor(params.sessionId, true);
             if (typeof params.cwd === "string") this.syncWorkspace(params.sessionId, params.cwd);
+            try {
+              this.syncProject(params.sessionId);
+              this.projectFailedMessage = undefined;
+            } catch (error) {
+              // BB answers a failed restore with session/new, which would drop the conversation's history.
+              this.projectFailedMessage = error instanceof Error ? error.message : String(error);
+              return this.rejectRequest(message, error);
+            }
           }
           if (this.requireRestore) this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
@@ -996,6 +1030,11 @@ export class AgyAcpProxy {
 
   fromAgent(line: string): void {
     const message = parse(line);
+    const held = message?.method === undefined ? undefined : this.openingSessions.get(message.params?.sessionId);
+    if (held) {
+      held.push(line);
+      return;
+    }
     if (message?.method === "session/request_permission" && isRequest(message)) {
       const sessionId = message.params?.sessionId;
       const canAutoApprove =
@@ -1088,7 +1127,7 @@ export class AgyAcpProxy {
         this.newSessionRequests.delete(message.id);
         const sessionId = message.result?.sessionId;
         if (typeof sessionId === "string") {
-          this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
+          this.sessions.set(sessionId, { cwd: context.params.cwd, mcpServers: context.params.mcpServers });
           this.seedSwarmBoardCursor(sessionId, context.isFork === true);
           if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
           if (this.options.deleteEphemeralSession && !context.isFork && !this.ephemeralDisqualified) {
@@ -1098,6 +1137,7 @@ export class AgyAcpProxy {
               this.disqualifyEphemeralSession();
             }
           }
+          if (context.projectId !== undefined) return this.openInProject(message, sessionId, context, context.projectId);
         }
       }
     }
@@ -1361,6 +1401,59 @@ export class AgyAcpProxy {
     }
   }
 
+  private rejectRequest(message: Json, error: unknown): void {
+    this.options.toClient(JSON.stringify({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: -32000, message: error instanceof Error ? error.message : String(error) },
+    }));
+  }
+
+  private syncProject(sessionId: string): void {
+    const projectId = this.options.project?.find();
+    try {
+      this.options.project?.assign(sessionId, projectId);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (projectId !== undefined) throw new Error(`could not apply the permissions of Antigravity project ${projectId}: ${detail}`);
+      this.options.log?.(`could not store the default Antigravity project in ${sessionId}: ${detail}`);
+    }
+  }
+
+  /**
+   * agy opens new and natively forked ACP sessions outside the project and reads the project of a
+   * conversation only when it loads it. A failure rejects the session, because it would run
+   * without the project's rules.
+   */
+  private openInProject(message: Json, sessionId: string, context: NewSessionContext, projectId: string): void {
+    const heldLines: string[] = [];
+    this.openingSessions.set(sessionId, heldLines);
+    const finish = (error?: unknown) => {
+      this.openingSessions.delete(sessionId);
+      if (error === undefined) {
+        this.options.toClient(JSON.stringify(message));
+        for (const heldLine of heldLines) this.fromAgent(heldLine);
+        return;
+      }
+      this.clearSession(sessionId);
+      const detail = error instanceof Error ? error.message : JSON.stringify(error);
+      this.rejectRequest(message, `Could not open the Antigravity conversation in project ${projectId}: ${detail}`);
+    };
+    this.request("session/close", { sessionId }, closed => {
+      if (closed.error) return finish(closed.error);
+      try {
+        if (!this.options.project?.assign(sessionId, projectId)) throw new Error("the conversation is not saved");
+        this.request("session/resume", {
+          ...context.params,
+          sessionId,
+          ...(context.instructions !== undefined ? { _meta: withSystemPrompt(context.params._meta, context.instructions) } : {}),
+        }, resumed => finish(resumed.error));
+      } catch (error) {
+        finish(error);
+      }
+    });
+  }
+
   private reapplyInstructions(message: Json, params: Json): string | undefined {
     const sessionId = params.sessionId;
     if (typeof sessionId !== "string") return undefined;
@@ -1412,6 +1505,7 @@ export class AgyAcpProxy {
     let forkedId: string;
     try {
       forkedId = this.options.fork!(sourceId);
+      this.syncProject(forkedId);
     } catch (error) {
       return reply({ error: { code: -32603, message: `Could not fork the Antigravity conversation: ${error instanceof Error ? error.message : String(error)}` } });
     }
@@ -1683,11 +1777,13 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   if (!disabled) touchProxyHostCopy(process.argv[1]);
   const Database = disabled ? undefined : await loadSqlite();
   if (!Database && !disabled) {
-    log("node:sqlite is unavailable in this Node.js; fallback session/fork, workspace directory sync, and discovery cleanup are disabled");
+    log("node:sqlite is unavailable in this Node.js; fallback session/fork, workspace directory sync, project permissions, and discovery cleanup are disabled");
   }
-  const appDataDir = resolveAgyAppDataDir(args);
+  const { geminiDir, appDataDir } = resolveAgyProfile(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
+  const projectDir = process.env[BB_ANTIGRAVITY_PROJECT_DIR_ENV] || undefined;
+  const projectLookupFailed = Boolean(process.env[BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV]);
   const pendingLaunch = disabled || ephemeralDiscovery ? {} : consumePendingLaunch(stateDir, threadId, log);
   if (stateDir && !disabled && !ephemeralDiscovery) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = sanitizeSubprocessEnv();
@@ -1722,6 +1818,13 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     ...(Database && !ephemeralDiscovery ? {
       fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log),
       syncWorkspace: (sessionId: string, cwd: string) => { syncAgyConversationWorkspace(appDataDir, sessionId, cwd, Database, log); },
+      project: {
+        find: () => {
+          if (projectLookupFailed) throw new Error("BB could not look up the folder of this thread's project, so its Antigravity permission rules are unknown. Send the message again.");
+          return projectDir ? openAgyProject(geminiDir, projectDir, log) : undefined;
+        },
+        assign: (sessionId: string, projectId: string | undefined) => assignAgyConversationProject(appDataDir, sessionId, projectId, Database),
+      },
     } : {}),
     log,
   });
