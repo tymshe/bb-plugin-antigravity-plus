@@ -16,6 +16,7 @@ function setupServerPlugin({
   hosts = [{ id: 'host-1', name: 'mac-mini', status: 'connected' }],
   onUsageLimits,
   onReadAuthStateStamp,
+  onGetProject,
 } = {}) {
   let envProviderId = null;
   let envResolver = null;
@@ -61,6 +62,7 @@ function setupServerPlugin({
       },
     },
     sdk: {
+      ...(onGetProject ? { projects: { get: async args => onGetProject(args) } } : {}),
       hosts: {
         async list() { return hosts; },
         async get({ hostId }) {
@@ -108,6 +110,33 @@ function setupServerPlugin({
     usageCalls,
   };
 }
+
+test('threads receive the folder of their BB project on their own machine', async () => {
+  let available = true;
+  const ctx = setupServerPlugin({
+    onGetProject: ({ projectId }) => {
+      if (!available) throw new Error('unavailable');
+      return {
+        sources: projectId === 'proj_personal' ? [] : [
+          { hostId: 'host-a', path: '/a/extra', isDefault: false },
+          { hostId: 'host-a', path: '/a/repo', isDefault: true },
+          { hostId: 'host-b', path: '/b/repo', isDefault: false },
+        ],
+      };
+    },
+  });
+  await ctx.ready;
+  const dir = async context => (await ctx.envResolver({ threadId: 'thr_1', projectId: 'proj_1', ...context }))
+    .find(entry => entry.name === 'BB_ANTIGRAVITY_PROJECT_DIR')?.value;
+
+  assert.equal(await dir({ hostId: 'host-a' }), '/a/repo');
+  assert.equal(await dir({ hostId: 'host-b' }), '/b/repo');
+  assert.equal(await dir({ hostId: 'host-c' }), undefined);
+  assert.equal(await dir({ hostId: 'host-a', projectId: 'proj_personal' }), undefined);
+  assert.equal(await dir({ hostId: 'host-a', projectId: null }), undefined);
+  available = false;
+  assert.equal(await dir({ hostId: 'host-a' }), '/a/repo', 'a failed lookup keeps the last known folder');
+});
 
 test('reload-auth emits unique non-secret markers, supports --host scoping, and keeps --help side-effect free', async () => {
   const ctx = setupServerPlugin({

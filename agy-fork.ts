@@ -30,11 +30,13 @@ import { cpSync, copyFileSync, existsSync, lstatSync, readdirSync, realpathSync,
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, posix, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readBoundedRegularFile } from "./runtime-primitives.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const BB_ANTIGRAVITY_GEMINI_DIR_ENV = "BB_ANTIGRAVITY_GEMINI_DIR";
 export const BB_ANTIGRAVITY_APP_DATA_DIR_ENV = "BB_ANTIGRAVITY_APP_DATA_DIR";
+export const BB_ANTIGRAVITY_PROJECT_DIR_ENV = "BB_ANTIGRAVITY_PROJECT_DIR";
 
 function nonEmptyProfileEnv(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -476,6 +478,50 @@ export function rewriteTrajectoryMetadataWorkspace(
   return Buffer.concat(chunks);
 }
 
+function updateTrajectoryMetadata(
+  appDataDir: string,
+  sessionId: string,
+  Database: SqliteDatabaseClass,
+  rewrite: (blob: Uint8Array) => Uint8Array | null,
+): "updated" | "unchanged" | "empty" | "missing" {
+  if (!UUID_PATTERN.test(sessionId)) return "missing";
+  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+  try {
+    if (!lstatSync(dbPath).isFile()) return "missing";
+  } catch {
+    return "missing";
+  }
+  const db = new Database(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 500");
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
+      .all();
+    if (hasTable.length === 0) return "empty";
+    const read = (): unknown => db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0]?.data;
+    const initial = read();
+    if (!(initial instanceof Uint8Array)) return "empty";
+    if (rewrite(initial) === null) return "unchanged";
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = read();
+      const updated = current instanceof Uint8Array ? rewrite(current) : null;
+      if (updated === null) {
+        db.exec("ROLLBACK");
+        return "unchanged";
+      }
+      db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
+      db.exec("COMMIT");
+      return "updated";
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
 /**
  * Updates the persisted primary workspace directory in `<appDataDir>/conversations/<sessionId>.db`
  * before `agy` opens the session via `session/resume` or `session/load`.
@@ -492,53 +538,115 @@ export function syncAgyConversationWorkspace(
   Database: SqliteDatabaseClass,
   log: (message: string) => void = () => {},
 ): boolean {
-  if (!UUID_PATTERN.test(sessionId)) return false;
   if (!cwd || !isAbsoluteForPlatform(cwd, process.platform)) return false;
   try {
     if (!statSync(cwd).isDirectory()) return false;
   } catch {
     return false;
   }
-  const dbPath = join(appDataDir, "conversations", `${sessionId}.db`);
   try {
-    if (!lstatSync(dbPath).isFile()) return false;
-  } catch {
-    return false;
-  }
-  let db: SqliteDatabase | undefined;
-  try {
-    db = new Database(dbPath);
-    db.exec("PRAGMA busy_timeout = 500");
-    const hasTable = db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'")
-      .all();
-    if (hasTable.length === 0) return false;
-    const initialRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
-    if (!(initialRow?.data instanceof Uint8Array)) return false;
-    if (rewriteTrajectoryMetadataWorkspace(initialRow.data, cwd) === null) return false;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const currentRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").all()[0];
-      const updated = currentRow?.data instanceof Uint8Array
-        ? rewriteTrajectoryMetadataWorkspace(currentRow.data, cwd)
-        : null;
-      if (updated === null) {
-        db.exec("ROLLBACK");
-        return false;
-      }
-      db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
-      db.exec("COMMIT");
-      return true;
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* Best effort. */ }
-      throw error;
-    }
+    return updateTrajectoryMetadata(appDataDir, sessionId, Database, blob => rewriteTrajectoryMetadataWorkspace(blob, cwd)) === "updated";
   } catch (error) {
     log(`could not sync workspace directory for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
-  } finally {
-    try { db?.close(); } catch { /* Best effort. */ }
   }
+}
+
+const TRAJECTORY_PROJECT_FIELD = 18;
+const DEFAULT_PROJECT_ID = "default-cli-project";
+
+function rewriteTrajectoryMetadataProject(blob: Uint8Array, projectId: string | undefined): Uint8Array | null {
+  const fields = decodeProtoFields(blob);
+  if (fields === null || fields.length === 0) {
+    if (projectId === undefined) return null;
+    throw new Error("the conversation metadata is malformed");
+  }
+  const isProject = (field: ProtoField) => field.fieldNumber === TRAJECTORY_PROJECT_FIELD && field.wireType === 2;
+  const current = fields.filter(isProject).map(field => bytesToUtf8(field.value));
+  if (projectId === undefined && current.length === 0) return null;
+  const target = projectId ?? DEFAULT_PROJECT_ID;
+  if (current.length === 1 && current[0] === target) return null;
+  return Buffer.concat([
+    ...fields.filter(field => !isProject(field)).map(field => field.raw),
+    encodeProtoLengthDelimited(TRAJECTORY_PROJECT_FIELD, Buffer.from(target, "utf8")),
+  ]);
+}
+
+/**
+ * Stores `projectId` in a conversation; without one, returns a conversation that is in another
+ * project to agy's default project. An `agy` process that already holds the conversation keeps the
+ * previous project until the session is closed and resumed.
+ * Returns `false` when the conversation does not exist, and throws when the project cannot be stored.
+ */
+export function assignAgyConversationProject(
+  appDataDir: string,
+  sessionId: string,
+  projectId: string | undefined,
+  Database: SqliteDatabaseClass,
+): boolean {
+  const result = updateTrajectoryMetadata(appDataDir, sessionId, Database, blob => rewriteTrajectoryMetadataProject(blob, projectId));
+  if (result === "empty" && projectId !== undefined) throw new Error("the conversation has no saved metadata");
+  return result !== "missing";
+}
+
+const MAX_PROJECT_BYTES = 1024 * 1024;
+
+function canonicalPath(path: string): string {
+  return normalizePathKey(defaultRealpath(path) ?? path, process.platform);
+}
+
+function containsPath(folder: string, path: string): boolean {
+  const { sep } = pathOpsFor(process.platform);
+  return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+}
+
+function projectFolders(project: any): string[] {
+  const resources = project?.projectResources?.resources;
+  if (!Array.isArray(resources)) return [];
+  return resources
+    .map(resource => resource?.folderUri ?? resource?.gitFolder?.folderUri)
+    .filter(uri => typeof uri === "string")
+    .map(uri => fileUriToPath(uri, process.platform))
+    .filter(path => path !== null);
+}
+
+/**
+ * Finds the Antigravity project whose folder is the deepest one containing `directory`.
+ * Throws when nothing matches but some project could not be read.
+ */
+export function findAgyProject(
+  geminiDir: string,
+  directory: string,
+  log: (message: string) => void = () => {},
+): string | undefined {
+  const projectsDir = join(geminiDir, "config", "projects");
+  let names: string[];
+  try {
+    names = readdirSync(projectsDir).filter(name => name.endsWith(".json")).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const folders: Array<{ id: string; path: string }> = [];
+  const unreadable: string[] = [];
+  for (const name of names) {
+    try {
+      const read = readBoundedRegularFile(join(projectsDir, name), MAX_PROJECT_BYTES, { followSymlinks: true });
+      if (!read.ok) throw new Error(read.reason);
+      const project = JSON.parse(read.content);
+      if (typeof project?.id !== "string" || project.id.length === 0) continue;
+      for (const folder of projectFolders(project)) folders.push({ id: project.id, path: canonicalPath(folder) });
+    } catch (error) {
+      unreadable.push(name);
+      log(`could not read Antigravity project ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const path = canonicalPath(directory);
+  const owner = folders
+    .filter(folder => containsPath(folder.path, path))
+    .reduce<{ id: string; path: string } | undefined>((best, folder) => (best && best.path.length >= folder.path.length ? best : folder), undefined);
+  if (owner === undefined && unreadable.length > 0) throw new Error(`could not read ${unreadable.join(", ")}`);
+  return owner?.id;
 }
 
 const MAX_EMPTY_BRAIN_DEPTH = 4;

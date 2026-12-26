@@ -2817,6 +2817,148 @@ test('proxy syncs conversation workspace before forwarding session/resume, sessi
   assert.ok(logs.some(entry => entry.includes('sqlite busy')));
 });
 
+function projectProxy({ assign = () => true, find = () => 'project-1', fork } = {}) {
+  const toAgent = [];
+  const toClient = [];
+  const assigned = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: raw => toAgent.push(JSON.parse(raw)),
+    toClient: raw => toClient.push(JSON.parse(raw)),
+    store: createInstructionStore(undefined),
+    ...(fork ? { fork } : {}),
+    findProject: find,
+    assignProject: (sessionId, projectId) => {
+      assigned.push([sessionId, projectId]);
+      return assign();
+    },
+  });
+  return { proxy, toAgent, toClient, assigned };
+}
+
+test('proxy opens a new session in its project before answering session/new', () => {
+  const { proxy, toAgent, toClient, assigned } = projectProxy();
+  const params = { cwd: '/project', mcpServers: [{ name: 'm' }], _meta: { antigravity: { systemPrompt: { append: 'rules' }, eagerMcpServers: ['m'] } } };
+  const update = { method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } };
+
+  proxy.fromClient(line({ id: 1, method: 'session/new', params }));
+  proxy.fromAgent(line({ id: 1, result: { sessionId: 's1', models: {} } }));
+  assert.equal(toAgent.at(-1).method, 'session/close');
+  assert.deepEqual(assigned, []);
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  assert.deepEqual(assigned, [['s1', 'project-1']]);
+  assert.equal(toAgent.at(-1).method, 'session/resume');
+  assert.deepEqual(toAgent.at(-1).params, { ...params, sessionId: 's1' });
+  proxy.fromAgent(line(update));
+  assert.deepEqual(toClient, []);
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  assert.deepEqual(toClient.map(message => message.result ?? message.method), [{ sessionId: 's1', models: {} }, 'session/update']);
+});
+
+test('proxy rejects a new session it cannot open in its project', () => {
+  const { proxy, toAgent, toClient } = projectProxy({ assign: () => { throw new Error('database is locked'); } });
+  proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/project', mcpServers: [] } }));
+  proxy.fromAgent(line({ id: 1, result: { sessionId: 's1' } }));
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  assert.deepEqual(toAgent.map(message => message.method), ['session/new', 'session/close']);
+  assert.equal(toClient.length, 1);
+  assert.equal(toClient[0].id, 1);
+  assert.match(toClient[0].error.message, /project-1: database is locked/);
+});
+
+test('proxy reopens a native fork in its project with the inherited instructions', () => {
+  const { proxy, toAgent, toClient, assigned } = projectProxy();
+  proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+  proxy.fromAgent(line({ id: 1, result: { agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/project', mcpServers: [], _meta: { antigravity: { systemPrompt: { append: 'rules' } } } } }));
+  proxy.fromAgent(line({ id: 2, result: { sessionId: 'source' } }));
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  proxy.fromClient(line({ id: 3, method: 'session/fork', params: { sessionId: 'source', cwd: '/project', mcpServers: [] } }));
+  proxy.fromAgent(line({ id: 3, result: { sessionId: 'forked' } }));
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  assert.deepEqual(assigned, [['source', 'project-1'], ['forked', 'project-1']]);
+  assert.equal(toAgent.at(-1).method, 'session/resume');
+  assert.deepEqual(toAgent.at(-1).params, {
+    sessionId: 'forked', cwd: '/project', mcpServers: [], _meta: { antigravity: { systemPrompt: { append: 'rules' } } },
+  });
+  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
+  assert.deepEqual(toClient.at(-1), { jsonrpc: '2.0', id: 3, result: { sessionId: 'forked' } });
+});
+
+test('proxy assigns the project before a restore and to a fallback fork', () => {
+  for (const method of ['session/resume', 'session/load']) {
+    const { proxy, toAgent, assigned } = projectProxy({ fork: () => 'copy' });
+    proxy.fromClient(line({ id: 1, method, params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+    assert.equal(toAgent.at(-1).method, method);
+    proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+    assert.equal(toAgent.at(-1).params.sessionId, 'copy');
+    assert.deepEqual(assigned, [['s1', 'project-1'], ['copy', 'project-1']]);
+  }
+});
+
+test('proxy opens sessions as usual when no project matches, project files are unreadable, or the reset fails', () => {
+  const cases = [
+    [{ find: () => undefined }, [['s1', undefined]]],
+    [{ find: () => { throw new Error('could not read broken.json'); } }, []],
+    [{ find: () => undefined, assign: () => { throw new Error('database is locked'); } }, [['s1', undefined]]],
+  ];
+  for (const [options, expected] of cases) {
+    const { proxy, toAgent, toClient, assigned } = projectProxy(options);
+    proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+    proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/work', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 2, result: { sessionId: 's2' } }));
+    assert.deepEqual(assigned, expected);
+    assert.deepEqual(toAgent.map(message => message.method), ['session/resume', 'session/new']);
+    assert.deepEqual(toClient.map(message => message.id), [2]);
+  }
+});
+
+test('real host bridge resumes a thread in the project of its BB project folder and keeps the conversation when that fails', { skip: process.platform === 'win32' }, async t => {
+  const { root, env } = setupFakeAgy(t, fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url)));
+  const record = join(root, 'record');
+  writeFileSync(record, '');
+  const project = join(root, 'project');
+  const worktree = join(root, 'worktree');
+  const projects = join(env.HOME, '.gemini', 'config', 'projects');
+  const conversations = join(env.HOME, '.gemini', 'antigravity-cli', 'conversations');
+  for (const dir of [project, worktree, projects, conversations]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(projects, 'project-1.json'), JSON.stringify({
+    id: 'project-1', projectResources: { resources: [{ folderUri: pathToFileURL(project).href }] },
+  }));
+  const sessionId = 'b5449c75-3010-4df4-b6be-2a3efaf34115';
+  const db = new DatabaseSync(join(conversations, `${sessionId}.db`));
+  t.after(() => db.close());
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('CREATE TABLE trajectory_metadata_blob (id text DEFAULT "main", data blob, PRIMARY KEY (id))');
+  db.prepare('INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)').run('main', Buffer.from('\x3a\x01w'));
+  const methods = () => readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(entry => JSON.parse(entry).method);
+  const stored = () => Buffer.from(db.prepare('SELECT data FROM trajectory_metadata_blob').get().data).toString();
+
+  await withHost(env, async ({ call }) => {
+    const resumed = await call('thread/resume', { ...sessionParams(project, 'thr-no-bb-project'), providerThreadId: sessionId });
+    assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
+  });
+  assert.doesNotMatch(stored(), /project-1$/, 'the working directory alone must not select a project');
+
+  await withHost({ ...env, RECORD_FILE: record }, async ({ call }) => {
+    const base = sessionParams(worktree, 'thr-locked');
+    const params = {
+      ...base,
+      providerThreadId: sessionId,
+      options: { ...base.options, envVars: { BB_ANTIGRAVITY_PROJECT_DIR: project } },
+    };
+    db.exec('BEGIN IMMEDIATE');
+    const refused = await call('thread/resume', params);
+    assert.match(JSON.stringify(refused.error), /project project-1: database is locked/);
+    assert.equal(methods().includes('session/new'), false, 'a failed restore must not start an empty session');
+
+    db.exec('ROLLBACK');
+    const resumed = await call('thread/resume', params);
+    assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
+  });
+  assert.match(stored(), /project-1$/);
+});
+
 test('proxy ephemeral discovery advertises session/delete, closes before deleting, rejects wrong ids, disqualifies on active methods, and falls back on close', () => {
   // 1. Happy path: advertise delete, session/new, session/set_config_option, session/delete -> session/close -> delete callback -> {}.
   {

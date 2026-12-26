@@ -31,6 +31,7 @@ bb thread spawn --project "$BB_PROJECT_ID" --provider antigravity-plus --model g
 - **Full access (`--permission-mode full`).** BB auto-approves ACP requests, including out-of-sandbox commands. When `subagentsDisabled` is on, native subagent tools are still denied while non-subagent tools remain auto-approved.
 - **Questions.** BB shows `ask_question` as a card with choices and free text.
 - **BB's own tools and MCP cards.** In every mode, the plugin approves calls to tools on BB's unambiguous `bb-bridge` MCP server (such as `check_ui` and enabled plugins' dynamic tools) without a prompt across both eager `mcp_bb-bridge_*` names and `agy 1.5.26+` lazy `call_mcp_tool` calls, as BB does for Claude Code. Lazy `call_mcp_tool` calls also render as native BB tool cards instead of shell command cards, and explicit non-canonical MCP tool names pass through intact without heuristic rewriting. Saved `settings.json` `permissions` rules are honored by `agy 1.5.30+` over ACP (older CLIs ignore them).
+- **Project rules.** A thread uses the `permissions` rules of the Antigravity project (`~/.gemini/config/projects/<id>.json`) that contains the folder of its BB project, combined with the global `settings.json` rules (`deny` over `ask` over `allow` on `agy 1.6.2+`; older CLIs let `allow` override `ask`). The deepest folder wins. The rules stay in effect in worktrees and after the thread moves to another directory, and subagents and Swarm workers inherit them. Edit the rules with `/permissions` (**Project** scope) in `agy --project <name>`.
 
 ## Swarms in BB
 

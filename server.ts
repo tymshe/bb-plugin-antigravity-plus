@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoundedMap } from "./runtime-primitives.ts";
-import { registerAntigravityAuthReload } from "./auth-reload.ts";
+import { BB_ANTIGRAVITY_PROJECT_DIR_ENV } from "./agy-fork.ts";
+import { registerAntigravityAuthReload, type ProviderEnvContext, type ProviderEnvEntry } from "./auth-reload.ts";
 import {
   builtinProviderRpcContract,
   registerBuiltinProviderCoexistence,
@@ -13,6 +14,7 @@ export { builtinProviderRpcContract, swarmRpcContract };
 
 const PROVIDER_ID = "antigravity-plus";
 const MAX_THREAD_IDENTITY_CACHE = 256;
+const MAX_PROJECT_DIR_CACHE = 256;
 const AUTH_STAMP_RPC_TIMEOUT_MS = 1_500;
 
 const launchSpec = {
@@ -25,6 +27,29 @@ const launchSpec = {
 interface CachedThreadTarget {
   providerThreadId: string;
   hostId: string;
+}
+
+function createProjectDirEnv(bb: BbPluginApi): (context: ProviderEnvContext) => Promise<ProviderEnvEntry[]> {
+  const lastKnown = new BoundedMap<string, string | undefined>(MAX_PROJECT_DIR_CACHE);
+  return async ({ projectId, hostId }) => {
+    if (projectId === null) return [];
+    const key = `${hostId}:${projectId}`;
+    let path: string | undefined;
+    try {
+      const { sources } = await bb.sdk.projects.get({ projectId });
+      const onHost = sources.filter(source => source.hostId === hostId);
+      path = (onHost.find(source => source.isDefault) ?? onHost[0])?.path;
+      lastKnown.set(key, path);
+    } catch {
+      path = lastKnown.get(key);
+    }
+    return path === undefined ? [] : [{
+      name: BB_ANTIGRAVITY_PROJECT_DIR_ENV,
+      value: path,
+      reason: "Apply the permission rules of the Antigravity project that contains this BB project",
+      recordValue: true,
+    }];
+  };
 }
 
 export default async function antigravity(bb: BbPluginApi) {
@@ -50,6 +75,7 @@ export default async function antigravity(bb: BbPluginApi) {
   registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
+    contributeEnv: createProjectDirEnv(bb),
   });
   registerBuiltinProviderCoexistence(bb);
 

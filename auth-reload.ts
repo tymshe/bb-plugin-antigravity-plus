@@ -5,9 +5,15 @@ export const BB_ANTIGRAVITY_AUTH_EPOCH_ENV = "BB_ANTIGRAVITY_AUTH_EPOCH";
 
 const CLI_NAME = "antigravity-plus";
 
+type ProviderEnvResolver = Parameters<BbPluginApi["providers"]["experimental_contributeEnv"]>[1];
+export type ProviderEnvContext = Parameters<ProviderEnvResolver>[0];
+export type ProviderEnvEntry = Awaited<ReturnType<ProviderEnvResolver>>[number];
+
 export interface AuthReloadRegistrationOptions {
   providerId: string;
   onReload?: (hostId?: string) => void;
+  /** Extra provider environment: BB accepts one contribution per provider from a plugin. */
+  contributeEnv?: (context: ProviderEnvContext) => Promise<ProviderEnvEntry[]>;
 }
 
 interface ReloadRecord {
@@ -94,10 +100,12 @@ export function registerAntigravityAuthReload(
   };
 
   if (bb.providers?.experimental_contributeEnv) {
-    bb.providers.experimental_contributeEnv(options.providerId, context => {
+    bb.providers.experimental_contributeEnv(options.providerId, async context => {
+      const extra = await options.contributeEnv?.(context) ?? [];
       const active = activeForHost(context.hostId);
-      if (!active) return [];
+      if (!active) return extra;
       return [
+        ...extra,
         {
           name: BB_ANTIGRAVITY_AUTH_EPOCH_ENV,
           value: active.marker,
