@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoundedMap } from "./runtime-primitives.ts";
-import { BB_ANTIGRAVITY_PROJECT_DIR_ENV, BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV } from "./agy-fork.ts";
+import { BB_ANTIGRAVITY_PROJECT_DIR_ENV, BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV } from "./agy-projects.ts";
 import { registerAntigravityAuthReload, type ProviderEnvContext, type ProviderEnvEntry } from "./auth-reload.ts";
 import {
   builtinProviderRpcContract,

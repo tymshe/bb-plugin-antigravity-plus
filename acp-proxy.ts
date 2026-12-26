@@ -69,17 +69,14 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import {
-  BB_ANTIGRAVITY_PROJECT_DIR_ENV,
-  BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV,
-  assignAgyConversationProject,
   cleanupEphemeralDiscoverySession,
-  openAgyProject,
   forkAgyConversation,
   resolveAgyAppDataDir,
   resolveAgyProfile,
   syncAgyConversationWorkspace,
   type SqliteDatabaseClass,
 } from "./agy-fork.ts";
+import { createAgyProjects, type AgyProjects } from "./agy-projects.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
 import {
@@ -848,11 +845,7 @@ export interface AgyAcpProxyOptions {
   fork?(sourceSessionId: string): string;
   /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
   syncWorkspace?(sessionId: string, cwd: string): void;
-  project?: {
-    /** Antigravity project of the thread, or `undefined` for the default one. Throws when it is unknown. */
-    find(): string | undefined;
-    assign(sessionId: string, projectId: string | undefined): boolean;
-  };
+  project?: AgyProjects;
   /** Removes a verified zero-step ephemeral discovery session created during `model/list`. */
   deleteEphemeralSession?(sessionId: string): boolean;
   log?(message: string): void;
@@ -1782,8 +1775,6 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const { geminiDir, appDataDir } = resolveAgyProfile(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
-  const projectDir = process.env[BB_ANTIGRAVITY_PROJECT_DIR_ENV] || undefined;
-  const projectLookupFailed = Boolean(process.env[BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV]);
   const pendingLaunch = disabled || ephemeralDiscovery ? {} : consumePendingLaunch(stateDir, threadId, log);
   if (stateDir && !disabled && !ephemeralDiscovery) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = sanitizeSubprocessEnv();
@@ -1818,13 +1809,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     ...(Database && !ephemeralDiscovery ? {
       fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log),
       syncWorkspace: (sessionId: string, cwd: string) => { syncAgyConversationWorkspace(appDataDir, sessionId, cwd, Database, log); },
-      project: {
-        find: () => {
-          if (projectLookupFailed) throw new Error("BB could not look up the folder of this thread's project, so its Antigravity permission rules are unknown. Send the message again.");
-          return projectDir ? openAgyProject(geminiDir, projectDir, log) : undefined;
-        },
-        assign: (sessionId: string, projectId: string | undefined) => assignAgyConversationProject(appDataDir, sessionId, projectId, Database),
-      },
+      project: createAgyProjects({ geminiDir, appDataDir, Database, log }),
     } : {}),
     log,
   });

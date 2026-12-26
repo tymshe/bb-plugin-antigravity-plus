@@ -46,6 +46,7 @@
     "acp-proxy.ts",
     "agy-fork.ts",
     "agy-plugins.ts",
+    "agy-projects.ts",
     "builtin-provider.ts",
     "quota-limit.ts",
     "runtime-primitives.ts",

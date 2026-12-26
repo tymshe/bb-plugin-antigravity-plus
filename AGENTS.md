@@ -112,7 +112,7 @@ resumes, forks, changes accounts, or shuts down.
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
   thread moves directories), project assignment (`openAgyProject` in
-  `agy-fork.ts` finds or creates the Antigravity project of the thread's BB project
+  `agy-projects.ts` finds or creates the Antigravity project of the thread's BB project
   folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`, and
   `assignAgyConversationProject` stores it in the conversation, new and natively forked sessions are closed and
   resumed before the reply because `agy` reads the project only when it loads a
@@ -127,6 +127,9 @@ resumes, forks, changes accounts, or shuts down.
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile.
+- `agy-projects.ts` owns everything that depends on how `agy` stores projects: the
+  files in `<geminiDir>/config/projects` and the project field of
+  `trajectory_metadata_blob`. `acp-proxy.ts` uses it only through `AgyProjects`.
 - `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
   `config.json` enablement, and `.git`/`.jj` repository-root discovery) and answers `resolveNativeRoots` through `host.ts`. Keep
   the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
