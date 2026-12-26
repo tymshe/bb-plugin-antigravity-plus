@@ -111,12 +111,12 @@ resumes, forks, changes accounts, or shuts down.
   `<system_instructions>` lifting), workspace directory sync via
   `agy-fork.ts` (`syncAgyConversationWorkspace` updates `trajectory_metadata_blob`
   before `session/resume`, `session/load`, and fallback `session/fork` when a
-  thread moves directories), project assignment (`findAgyProject` and
-  `assignAgyConversationProject` in `agy-fork.ts` store the Antigravity project that
-  contains the thread's BB project folder, which `server.ts` contributes as
-  `BB_ANTIGRAVITY_PROJECT_DIR`, new and natively forked sessions are closed and
+  thread moves directories), project assignment (`openAgyProject` in
+  `agy-fork.ts` finds or creates the Antigravity project of the thread's BB project
+  folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`, and
+  `assignAgyConversationProject` stores it in the conversation, new and natively forked sessions are closed and
   resumed before the reply because `agy` reads the project only when it loads a
-  conversation, and a restore that cannot store the project refuses the fresh
+  conversation, and a restore that cannot look up or store the project refuses the fresh
   `session/new` BB would send next), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers

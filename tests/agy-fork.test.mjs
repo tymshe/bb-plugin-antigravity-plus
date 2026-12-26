@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   assignAgyConversationProject,
   cleanupEphemeralDiscoverySession,
-  findAgyProject,
+  openAgyProject,
   forkAgyConversation,
   resolveAgyAppDataDir,
   rewriteTrajectoryMetadataWorkspace,
@@ -318,51 +318,65 @@ test('syncAgyConversationWorkspace updates SQLite safely under concurrent reader
   }
 });
 
-test('findAgyProject picks the deepest project folder', t => {
+function projectStore(t) {
   const root = mkdtempSync(join(tmpdir(), 'agy-projects-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const gemini = join(root, 'gemini');
   const projects = join(gemini, 'config', 'projects');
-  const outer = join(root, 'outer');
-  const inner = join(outer, 'inner app');
-  const sibling = join(root, 'outer-sibling');
-  for (const dir of [projects, join(inner, 'src'), sibling]) {
-    mkdirSync(dir, { recursive: true });
-  }
-  const save = (id, resource) => writeFileSync(join(projects, `${id}.json`), JSON.stringify({ id, projectResources: { resources: [resource] } }));
+  const folder = name => {
+    const path = join(root, name);
+    mkdirSync(path, { recursive: true });
+    return path;
+  };
+  const save = (id, resource) => {
+    mkdirSync(projects, { recursive: true });
+    writeFileSync(join(projects, `${id}.json`), JSON.stringify({ id, projectResources: { resources: [resource] } }));
+  };
+  return { root, gemini, projects, folder, save };
+}
+
+test('openAgyProject uses the project that lists the folder and creates one for any other folder', t => {
+  const { gemini, projects, folder, save } = projectStore(t);
+  const outer = folder('outer');
+  const inner = folder('outer/inner app');
   save('project-outer', { folderUri: pathToFileURL(outer).href });
-  save('project-inner', { gitFolder: { folderUri: pathToFileURL(inner).href } });
-  writeFileSync(join(projects, 'default-cli-project.json'), JSON.stringify({ id: 'default-cli-project', projectResources: {} }));
+  assert.equal(openAgyProject(gemini, outer), 'project-outer');
+
+  const id = openAgyProject(gemini, inner);
+  assert.deepEqual(JSON.parse(readFileSync(join(projects, `${id}.json`), 'utf8')), {
+    id, name: 'inner app', projectResources: { resources: [{ folderUri: pathToFileURL(inner).href }] },
+  });
+  assert.equal(openAgyProject(gemini, inner), id);
+  assert.equal(readdirSync(projects).length, 2);
+
+  save('project-git', { gitFolder: { folderUri: pathToFileURL(folder('git')).href } });
+  assert.equal(openAgyProject(gemini, folder('git')), 'project-git');
+});
+
+test('openAgyProject creates nothing for a missing folder, next to an unreadable project, or after the user moved the project', t => {
+  const { root, gemini, projects, folder, save } = projectStore(t);
+  assert.equal(openAgyProject(gemini, join(root, 'missing')), undefined);
+
+  const app = folder('app');
+  const id = openAgyProject(gemini, app);
+  save(id, { folderUri: pathToFileURL(folder('elsewhere')).href });
+  assert.equal(openAgyProject(gemini, app), undefined);
+
   writeFileSync(join(projects, 'broken.json'), '{');
   const logs = [];
-
-  assert.equal(findAgyProject(gemini, outer, line => logs.push(line)), 'project-outer');
-  assert.ok(logs.some(line => line.includes('broken.json')));
-  assert.equal(findAgyProject(gemini, join(inner, 'src')), 'project-inner');
-  assert.throws(() => findAgyProject(gemini, sibling), /broken\.json/);
-  rmSync(join(projects, 'broken.json'));
-  assert.equal(findAgyProject(gemini, sibling), undefined);
-  assert.equal(findAgyProject(join(root, 'no-gemini'), outer), undefined);
+  assert.equal(openAgyProject(gemini, folder('other'), line => logs.push(line)), undefined);
+  assert.match(logs.join('\n'), /broken\.json/);
+  assert.deepEqual(readdirSync(projects).sort(), [`${id}.json`, 'broken.json'].sort());
 });
 
-test('findAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {
-  const root = mkdtempSync(join(tmpdir(), 'agy-projects-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const gemini = join(root, 'gemini');
-  const projects = join(gemini, 'config', 'projects');
-  const app = join(root, 'd', 'app');
-  const alias = join(root, 'a-much-longer-name-for-the-same-directory');
-  mkdirSync(projects, { recursive: true });
-  mkdirSync(app, { recursive: true });
-  symlinkSync(join(root, 'd'), alias);
-  for (const [id, folder] of [['project-outer', alias], ['project-app', app]]) {
-    writeFileSync(join(projects, `${id}.json`), JSON.stringify({ id, projectResources: { resources: [{ folderUri: pathToFileURL(folder).href }] } }));
-  }
-  assert.equal(findAgyProject(gemini, join(alias, 'app')), 'project-app');
-  assert.equal(findAgyProject(gemini, join(root, 'd')), 'project-outer');
+test('openAgyProject compares real paths', { skip: process.platform === 'win32' }, t => {
+  const { root, gemini, folder, save } = projectStore(t);
+  save('project-app', { folderUri: pathToFileURL(folder('app')).href });
+  symlinkSync(join(root, 'app'), join(root, 'alias'));
+  assert.equal(openAgyProject(gemini, join(root, 'alias')), 'project-app');
 });
 
-test('assignAgyConversationProject replaces only the project, falls back to the default project, and reports metadata it cannot update', t => {
+test('assignAgyConversationProject replaces only the project, stores the default project without one, and reports metadata it cannot update', t => {
   const app = mkdtempSync(join(tmpdir(), 'agy-project-'));
   t.after(() => rmSync(app, { recursive: true, force: true }));
   mkdirSync(join(app, 'conversations'));
@@ -393,10 +407,9 @@ test('assignAgyConversationProject replaces only the project, falls back to the 
   assert.equal(assignAgyConversationProject(app, OTHER, 'project-a', DatabaseSync), false);
   seed(OTHER, workspace);
   assert.equal(assignAgyConversationProject(app, OTHER, undefined, DatabaseSync), true);
-  assert.deepEqual(stored(OTHER), workspace);
+  assert.deepEqual(stored(OTHER), Buffer.concat([workspace, lenField(18, 'default-cli-project')]));
   seed(NEW, Buffer.from([0xff]));
   assert.throws(() => assignAgyConversationProject(app, NEW, 'project-a', DatabaseSync), /malformed/);
-  assert.equal(assignAgyConversationProject(app, NEW, undefined, DatabaseSync), true);
 });
 
 function createDiscoveryStub(app, id, { stepCount = 0, includeStepsTable = true, withSidecars = true, withAnnotation = true, brainFiles = [] } = {}) {

@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoundedMap } from "./runtime-primitives.ts";
-import { BB_ANTIGRAVITY_PROJECT_DIR_ENV } from "./agy-fork.ts";
+import { BB_ANTIGRAVITY_PROJECT_DIR_ENV, BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV } from "./agy-fork.ts";
 import { registerAntigravityAuthReload, type ProviderEnvContext, type ProviderEnvEntry } from "./auth-reload.ts";
 import {
   builtinProviderRpcContract,
@@ -14,7 +14,6 @@ export { builtinProviderRpcContract, swarmRpcContract };
 
 const PROVIDER_ID = "antigravity-plus";
 const MAX_THREAD_IDENTITY_CACHE = 256;
-const MAX_PROJECT_DIR_CACHE = 256;
 const AUTH_STAMP_RPC_TIMEOUT_MS = 1_500;
 
 const launchSpec = {
@@ -29,27 +28,26 @@ interface CachedThreadTarget {
   hostId: string;
 }
 
-function createProjectDirEnv(bb: BbPluginApi): (context: ProviderEnvContext) => Promise<ProviderEnvEntry[]> {
-  const lastKnown = new BoundedMap<string, string | undefined>(MAX_PROJECT_DIR_CACHE);
-  return async ({ projectId, hostId }) => {
-    if (projectId === null) return [];
-    const key = `${hostId}:${projectId}`;
-    let path: string | undefined;
-    try {
-      const { sources } = await bb.sdk.projects.get({ projectId });
-      const onHost = sources.filter(source => source.hostId === hostId);
-      path = (onHost.find(source => source.isDefault) ?? onHost[0])?.path;
-      lastKnown.set(key, path);
-    } catch {
-      path = lastKnown.get(key);
-    }
+async function projectDirEnv(bb: BbPluginApi, { projectId, hostId }: ProviderEnvContext): Promise<ProviderEnvEntry[]> {
+  if (projectId === null) return [];
+  try {
+    const { sources } = await bb.sdk.projects.get({ projectId });
+    const onHost = sources.filter(source => source.hostId === hostId);
+    const path = (onHost.find(source => source.isDefault) ?? onHost[0])?.path;
     return path === undefined ? [] : [{
       name: BB_ANTIGRAVITY_PROJECT_DIR_ENV,
       value: path,
-      reason: "Apply the permission rules of the Antigravity project that contains this BB project",
+      reason: "Apply the permission rules of the Antigravity project with the folder of this BB project",
       recordValue: true,
     }];
-  };
+  } catch {
+    return [{
+      name: BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV,
+      value: "1",
+      reason: "Refuse to open the thread without the permission rules of its Antigravity project",
+      recordValue: true,
+    }];
+  }
 }
 
 export default async function antigravity(bb: BbPluginApi) {
@@ -75,7 +73,7 @@ export default async function antigravity(bb: BbPluginApi) {
   registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
-    contributeEnv: createProjectDirEnv(bb),
+    contributeEnv: context => projectDirEnv(bb, context),
   });
   registerBuiltinProviderCoexistence(bb);
 

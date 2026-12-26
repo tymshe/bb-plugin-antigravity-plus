@@ -2826,10 +2826,12 @@ function projectProxy({ assign = () => true, find = () => 'project-1', fork } = 
     toClient: raw => toClient.push(JSON.parse(raw)),
     store: createInstructionStore(undefined),
     ...(fork ? { fork } : {}),
-    findProject: find,
-    assignProject: (sessionId, projectId) => {
-      assigned.push([sessionId, projectId]);
-      return assign();
+    project: {
+      find,
+      assign: (sessionId, projectId) => {
+        assigned.push([sessionId, projectId]);
+        return assign();
+      },
     },
   });
   return { proxy, toAgent, toClient, assigned };
@@ -2855,14 +2857,37 @@ test('proxy opens a new session in its project before answering session/new', ()
 });
 
 test('proxy rejects a new session it cannot open in its project', () => {
-  const { proxy, toAgent, toClient } = projectProxy({ assign: () => { throw new Error('database is locked'); } });
-  proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/project', mcpServers: [] } }));
-  proxy.fromAgent(line({ id: 1, result: { sessionId: 's1' } }));
-  proxy.fromAgent(line({ id: toAgent.at(-1).id, result: {} }));
-  assert.deepEqual(toAgent.map(message => message.method), ['session/new', 'session/close']);
-  assert.equal(toClient.length, 1);
-  assert.equal(toClient[0].id, 1);
-  assert.match(toClient[0].error.message, /project-1: database is locked/);
+  const update = { method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } };
+  const cases = [
+    { failing: 'session/close' },
+    { assign: () => { throw new Error('database is locked'); } },
+    { assign: () => false },
+    { failing: 'session/resume' },
+  ];
+  for (const { failing, assign } of cases) {
+    const { proxy, toAgent, toClient } = projectProxy(assign ? { assign } : {});
+    proxy.fromClient(line({ id: 1, method: 'session/new', params: { cwd: '/project', mcpServers: [] } }));
+    proxy.fromAgent(line({ id: 1, result: { sessionId: 's1' } }));
+    proxy.fromAgent(line(update));
+    for (let seen = 1; seen < toAgent.length; seen += 1) {
+      const { id, method } = toAgent[seen];
+      proxy.fromAgent(line({ id, ...(method === failing ? { error: { code: -1, message: 'failed' } } : { result: {} }) }));
+    }
+    assert.equal(toAgent.at(-1).method, failing ?? 'session/close');
+    assert.deepEqual(toClient.map(message => message.id), [1]);
+    assert.match(toClient[0].error.message, /in project project-1: /);
+  }
+});
+
+test('proxy refuses to open a session while its project is unknown', () => {
+  for (const method of ['session/new', 'session/fork', 'session/resume', 'session/load']) {
+    const { proxy, toAgent, toClient } = projectProxy({ find: () => { throw new Error('project lookup failed'); } });
+    proxy.fromClient(line({ id: 1, method, params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+    proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/work', mcpServers: [] } }));
+    assert.deepEqual(toAgent, []);
+    assert.deepEqual(toClient.map(message => message.id), [1, 2]);
+    for (const { error } of toClient) assert.match(error.message, /project lookup failed/);
+  }
 });
 
 test('proxy reopens a native fork in its project with the inherited instructions', () => {
@@ -2896,18 +2921,13 @@ test('proxy assigns the project before a restore and to a fallback fork', () => 
   }
 });
 
-test('proxy opens sessions as usual when no project matches, project files are unreadable, or the reset fails', () => {
-  const cases = [
-    [{ find: () => undefined }, [['s1', undefined]]],
-    [{ find: () => { throw new Error('could not read broken.json'); } }, []],
-    [{ find: () => undefined, assign: () => { throw new Error('database is locked'); } }, [['s1', undefined]]],
-  ];
-  for (const [options, expected] of cases) {
-    const { proxy, toAgent, toClient, assigned } = projectProxy(options);
+test('proxy opens a thread without a project in the default one, even when that cannot be stored', () => {
+  for (const assign of [() => true, () => { throw new Error('database is locked'); }]) {
+    const { proxy, toAgent, toClient, assigned } = projectProxy({ find: () => undefined, assign });
     proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
     proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/work', mcpServers: [] } }));
     proxy.fromAgent(line({ id: 2, result: { sessionId: 's2' } }));
-    assert.deepEqual(assigned, expected);
+    assert.deepEqual(assigned, [['s1', undefined]]);
     assert.deepEqual(toAgent.map(message => message.method), ['session/resume', 'session/new']);
     assert.deepEqual(toClient.map(message => message.id), [2]);
   }
@@ -2938,7 +2958,7 @@ test('real host bridge resumes a thread in the project of its BB project folder 
     const resumed = await call('thread/resume', { ...sessionParams(project, 'thr-no-bb-project'), providerThreadId: sessionId });
     assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
   });
-  assert.doesNotMatch(stored(), /project-1$/, 'the working directory alone must not select a project');
+  assert.match(stored(), /default-cli-project$/, 'the working directory alone must not select a project');
 
   await withHost({ ...env, RECORD_FILE: record }, async ({ call }) => {
     const base = sessionParams(worktree, 'thr-locked');
@@ -2953,6 +2973,11 @@ test('real host bridge resumes a thread in the project of its BB project folder 
     assert.equal(methods().includes('session/new'), false, 'a failed restore must not start an empty session');
 
     db.exec('ROLLBACK');
+    const unknown = await call('thread/resume', {
+      ...params, options: { ...params.options, envVars: { BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED: '1' } },
+    });
+    assert.match(JSON.stringify(unknown.error), /could not look up the folder/);
+    assert.equal(methods().includes('session/new'), false);
     const resumed = await call('thread/resume', params);
     assert.equal(resumed.result?.providerThreadId, sessionId, JSON.stringify(resumed));
   });

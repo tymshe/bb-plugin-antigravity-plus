@@ -25,18 +25,19 @@
  * - Brain and annotation copies are best effort; the database copy is what makes the fork resumable.
  * - Forks only at the tip: the whole history is copied.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { cpSync, copyFileSync, existsSync, lstatSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, posix, win32 } from "node:path";
+import { basename, isAbsolute, join, normalize, posix, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readBoundedRegularFile } from "./runtime-primitives.ts";
+import { atomicWriteFile, readBoundedRegularFile } from "./runtime-primitives.ts";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const BB_ANTIGRAVITY_GEMINI_DIR_ENV = "BB_ANTIGRAVITY_GEMINI_DIR";
 export const BB_ANTIGRAVITY_APP_DATA_DIR_ENV = "BB_ANTIGRAVITY_APP_DATA_DIR";
 export const BB_ANTIGRAVITY_PROJECT_DIR_ENV = "BB_ANTIGRAVITY_PROJECT_DIR";
+export const BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV = "BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED";
 
 function nonEmptyProfileEnv(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -508,7 +509,7 @@ function updateTrajectoryMetadata(
       const updated = current instanceof Uint8Array ? rewrite(current) : null;
       if (updated === null) {
         db.exec("ROLLBACK");
-        return "unchanged";
+        return current instanceof Uint8Array ? "unchanged" : "empty";
       }
       db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
       db.exec("COMMIT");
@@ -555,27 +556,22 @@ export function syncAgyConversationWorkspace(
 const TRAJECTORY_PROJECT_FIELD = 18;
 const DEFAULT_PROJECT_ID = "default-cli-project";
 
-function rewriteTrajectoryMetadataProject(blob: Uint8Array, projectId: string | undefined): Uint8Array | null {
+function rewriteTrajectoryMetadataProject(blob: Uint8Array, projectId: string): Uint8Array | null {
   const fields = decodeProtoFields(blob);
-  if (fields === null || fields.length === 0) {
-    if (projectId === undefined) return null;
-    throw new Error("the conversation metadata is malformed");
-  }
+  if (fields === null || fields.length === 0) throw new Error("the conversation metadata is malformed");
   const isProject = (field: ProtoField) => field.fieldNumber === TRAJECTORY_PROJECT_FIELD && field.wireType === 2;
   const current = fields.filter(isProject).map(field => bytesToUtf8(field.value));
-  if (projectId === undefined && current.length === 0) return null;
-  const target = projectId ?? DEFAULT_PROJECT_ID;
-  if (current.length === 1 && current[0] === target) return null;
+  if (current.length === 1 && current[0] === projectId) return null;
   return Buffer.concat([
     ...fields.filter(field => !isProject(field)).map(field => field.raw),
-    encodeProtoLengthDelimited(TRAJECTORY_PROJECT_FIELD, Buffer.from(target, "utf8")),
+    encodeProtoLengthDelimited(TRAJECTORY_PROJECT_FIELD, Buffer.from(projectId, "utf8")),
   ]);
 }
 
 /**
- * Stores `projectId` in a conversation; without one, returns a conversation that is in another
- * project to agy's default project. An `agy` process that already holds the conversation keeps the
- * previous project until the session is closed and resumed.
+ * Stores `projectId`, or agy's default project, in a conversation. `agy` applies no project rules to
+ * a loaded conversation without a stored project or with the id of a deleted one. An `agy` process
+ * that already holds the conversation keeps the previous project until the session is closed and resumed.
  * Returns `false` when the conversation does not exist, and throws when the project cannot be stored.
  */
 export function assignAgyConversationProject(
@@ -584,8 +580,8 @@ export function assignAgyConversationProject(
   projectId: string | undefined,
   Database: SqliteDatabaseClass,
 ): boolean {
-  const result = updateTrajectoryMetadata(appDataDir, sessionId, Database, blob => rewriteTrajectoryMetadataProject(blob, projectId));
-  if (result === "empty" && projectId !== undefined) throw new Error("the conversation has no saved metadata");
+  const result = updateTrajectoryMetadata(appDataDir, sessionId, Database, blob => rewriteTrajectoryMetadataProject(blob, projectId ?? DEFAULT_PROJECT_ID));
+  if (result === "empty") throw new Error("the conversation has no saved metadata");
   return result !== "missing";
 }
 
@@ -593,11 +589,6 @@ const MAX_PROJECT_BYTES = 1024 * 1024;
 
 function canonicalPath(path: string): string {
   return normalizePathKey(defaultRealpath(path) ?? path, process.platform);
-}
-
-function containsPath(folder: string, path: string): boolean {
-  const { sep } = pathOpsFor(process.platform);
-  return path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
 }
 
 function projectFolders(project: any): string[] {
@@ -611,42 +602,56 @@ function projectFolders(project: any): string[] {
 }
 
 /**
- * Finds the Antigravity project whose folder is the deepest one containing `directory`.
- * Throws when nothing matches but some project could not be read.
+ * Returns the Antigravity project that lists `directory` as one of its folders and creates it when
+ * there is none, in the format of `agy --new-project`. Returns `undefined` when a project file is
+ * unreadable, because it may already list the folder, or when the project cannot be written.
  */
-export function findAgyProject(
+export function openAgyProject(
   geminiDir: string,
   directory: string,
   log: (message: string) => void = () => {},
 ): string | undefined {
   const projectsDir = join(geminiDir, "config", "projects");
-  let names: string[];
+  const target = canonicalPath(directory);
+  let names: string[] = [];
   try {
     names = readdirSync(projectsDir).filter(name => name.endsWith(".json")).sort();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+    if (!isEnoent(error)) {
+      log(`could not list Antigravity projects: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
   }
-  const folders: Array<{ id: string; path: string }> = [];
-  const unreadable: string[] = [];
+  let unreadable = false;
   for (const name of names) {
     try {
       const read = readBoundedRegularFile(join(projectsDir, name), MAX_PROJECT_BYTES, { followSymlinks: true });
       if (!read.ok) throw new Error(read.reason);
       const project = JSON.parse(read.content);
       if (typeof project?.id !== "string" || project.id.length === 0) continue;
-      for (const folder of projectFolders(project)) folders.push({ id: project.id, path: canonicalPath(folder) });
+      if (projectFolders(project).some(folder => canonicalPath(folder) === target)) return project.id;
     } catch (error) {
-      unreadable.push(name);
+      unreadable = true;
       log(`could not read Antigravity project ${name}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const path = canonicalPath(directory);
-  const owner = folders
-    .filter(folder => containsPath(folder.path, path))
-    .reduce<{ id: string; path: string } | undefined>((best, folder) => (best && best.path.length >= folder.path.length ? best : folder), undefined);
-  if (owner === undefined && unreadable.length > 0) throw new Error(`could not read ${unreadable.join(", ")}`);
-  return owner?.id;
+  if (unreadable) return undefined;
+  // Threads that start at the same time derive the same id and write the same file.
+  const id = createHash("sha256").update(target).digest("hex").replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-8$3-8$4-$5");
+  const name = `${id}.json`;
+  if (names.includes(name)) return undefined;
+  try {
+    if (!statSync(directory).isDirectory()) return undefined;
+    atomicWriteFile(join(projectsDir, name), `${JSON.stringify({
+      id,
+      name: basename(directory) || directory,
+      projectResources: { resources: [{ folderUri: pathToFileURL(directory).href }] },
+    }, null, 2)}\n`);
+    return id;
+  } catch (error) {
+    log(`could not create an Antigravity project for ${directory}: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
 }
 
 const MAX_EMPTY_BRAIN_DEPTH = 4;
