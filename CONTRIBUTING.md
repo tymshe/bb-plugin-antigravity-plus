@@ -31,10 +31,10 @@ npm run build
 npm run check:release
 ```
 
-When changing CLI flags, modes, or quota parsing, also run the live smoke check with a signed-in `agy`:
+When changing CLI flags, modes, quota parsing, or project handling, also run the live smoke check with a signed-in `agy`:
 
 ```sh
-npm run smoke -- --modes --usage
+npm run smoke -- --modes --usage --projects
 ```
 
 ## Pull request checklist

@@ -69,7 +69,7 @@ function verify() {
   run("npm", ["audit", "--audit-level=low"]);
   run("git", ["diff", "--check"]);
   run("git", ["diff", "--cached", "--check"]);
-  if (flags.has("--smoke")) run("npm", ["run", "smoke", "--", "--modes", "--usage"]);
+  if (flags.has("--smoke")) run("npm", ["run", "smoke", "--", "--modes", "--usage", "--projects"]);
 
   const tag = `v${version}`;
   console.log("Release preflight passed.");

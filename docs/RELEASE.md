@@ -44,10 +44,10 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    ISO_HOME=$(mktemp -d) && env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" npm test && test ! -e "$ISO_HOME/.bb" && find "$ISO_HOME" -depth -delete
    npm run build
    npm run check:release
-   npm run smoke -- --modes --usage
+   npm run smoke -- --modes --usage --projects
    git diff --check
    ```
-   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host.
+   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host. The `--projects` check runs real `agy` through the ACP proxy with a temporary profile and a local model, and fails when `agy` stops applying the `deny` rule of an Antigravity project.
 3. **Install locally into BB and verify live surfaces:**
    ```sh
    bb plugin install --yes .

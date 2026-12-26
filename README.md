@@ -233,7 +233,7 @@ npm run check
 npm test
 npm run build
 npm run check:release
-npm run smoke -- --modes --usage
+npm run smoke -- --modes --usage --projects
 npm pack --dry-run --ignore-scripts
 ```
 

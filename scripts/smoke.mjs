@@ -9,10 +9,12 @@ import { providerUsageResultSchema } from '@get-bb/plugin-sdk/provider-bridge';
 import { parseAgyVersion } from '../acp-proxy.ts';
 import { resolveAntigravityCommand } from '../cli.ts';
 import { readAntigravityProviderUsage } from '../usage.ts';
+import { checkProjectRules } from './smoke-projects.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
 const command = resolveAntigravityCommand('agy');
 if (!command) throw new Error('Antigravity CLI was not found on this host.');
+if (process.argv.includes('--projects')) await checkProjectRules(command);
 const cwd = await mkdtemp(join(tmpdir(), 'bb-antigravity-smoke-'));
 const child = spawn(command, ['acp', '--disable-telemetry'], { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
 const closed = new Promise(resolve => child.once('close', resolve));
