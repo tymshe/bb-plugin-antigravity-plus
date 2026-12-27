@@ -15,6 +15,7 @@ test('registers a native ACP provider without changing credentials or bypassing 
           'subagentsDisabled',
           'acceptEditsApproval',
           'sandbox',
+          'createProjects',
         ]);
         assert.equal(descriptors.autoOpenSwarmBoard.default, true);
         assert.equal(descriptors.commandDescriptionsEnabled.default, true);
@@ -23,6 +24,7 @@ test('registers a native ACP provider without changing credentials or bypassing 
         assert.equal(descriptors.acceptEditsApproval.default, 'ask');
         assert.deepEqual(descriptors.acceptEditsApproval.options, ['ask', 'auto-in-sandbox', 'auto-all']);
         assert.equal(descriptors.sandbox.default, false);
+        assert.equal(descriptors.createProjects.default, false);
         return { get: async () => ({}), onChange() {} };
       },
     },

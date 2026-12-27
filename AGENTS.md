@@ -128,15 +128,17 @@ resumes, forks, changes accounts, or shuts down.
   thread moves directories), project assignment (`findAgyProject` in
   `agy-projects.ts` reads `<geminiDir>/config/projects/*.json` strictly
   read-only to match an existing Antigravity project for the thread's BB
-  project folder, which `server.ts` contributes as `BB_ANTIGRAVITY_PROJECT_DIR`
+  project folder, and `openAgyProject` also creates a missing one when the
+  `createProjects` setting contributes `BB_ANTIGRAVITY_CREATE_PROJECT`.
+  `server.ts` contributes the folder as `BB_ANTIGRAVITY_PROJECT_DIR`
   with last-known caching on transient lookup errors, and
   `assignAgyConversationProject` stores it in the conversation. Only in a
-  matched existing project are new and natively forked sessions closed and
+  matched or created project are new and natively forked sessions closed and
   resumed before the reply, because an `agy` worker reads the project only when
   it loads a conversation and `--process-per-session` starts a new worker for
   the resume. A restore that cannot look up or store a matched project refuses
-  the fresh `session/new` BB would send next. Without a matched project, new
-  sessions incur no reopen overhead, no project files are created, and restores
+  the fresh `session/new` BB would send next. Without a project, new
+  sessions incur no reopen overhead and restores
   store `default-cli-project` while logging failures), guarded ephemeral `model/list` discovery cleanup
   (`cli.ts` passes `--ephemeral-discovery` strictly on `model/list` ACP
   launches; the proxy advertises `sessionCapabilities.delete`, answers

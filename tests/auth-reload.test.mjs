@@ -17,6 +17,7 @@ function setupServerPlugin({
   onUsageLimits,
   onReadAuthStateStamp,
   onGetProject = () => ({ sources: [] }),
+  getSettings = async () => ({}),
 } = {}) {
   let envProviderId = null;
   let envResolver = null;
@@ -26,7 +27,7 @@ function setupServerPlugin({
 
   const ready = plugin({
     pluginId: 'antigravity-plus',
-    settings: { define() { return { get: async () => ({}), onChange() {} }; } },
+    settings: { define() { return { get: getSettings, onChange() {} }; } },
     ...(onReadAuthStateStamp
       ? {
           hosts: {
@@ -160,6 +161,26 @@ test('threads receive the folder of their BB project on their own machine and ke
   available = true;
   hostAPath = '/a/repo-v2';
   assert.equal(await dir({ hostId: 'host-a' }), '/a/repo-v2', 'live updates refresh the cached folder immediately');
+});
+
+test('threads may create an Antigravity project only with createProjects on and a known BB project folder', async () => {
+  let createProjects = false;
+  const ctx = setupServerPlugin({
+    getSettings: async () => ({ createProjects }),
+    onGetProject: ({ projectId }) => {
+      if (projectId === 'proj_error') throw new Error('unavailable');
+      return { sources: projectId === 'proj_personal' ? [] : [{ hostId: 'host-a', path: '/a/repo', isDefault: true }] };
+    },
+  });
+  await ctx.ready;
+  const names = async projectId => (await ctx.envResolver({ threadId: 'thr_1', projectId, hostId: 'host-a' })).map(({ name }) => name);
+
+  assert.deepEqual(await names('proj_1'), ['BB_ANTIGRAVITY_PROJECT_DIR']);
+  createProjects = true;
+  assert.deepEqual(await names('proj_1'), ['BB_ANTIGRAVITY_PROJECT_DIR', 'BB_ANTIGRAVITY_CREATE_PROJECT']);
+  assert.deepEqual(await names('proj_personal'), []);
+  assert.deepEqual(await names(null), []);
+  assert.deepEqual(await names('proj_error'), ['BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED']);
 });
 
 test('reload-auth emits unique non-secret markers, supports --host scoping, and keeps --help side-effect free', async () => {

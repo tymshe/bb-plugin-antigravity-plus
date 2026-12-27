@@ -174,7 +174,7 @@ Pick **Antigravity Provider +** (`antigravity-plus`) in BB's provider selector, 
 | Permissions | **Accept edits** | Workspace edits run natively. Other ACP prompts follow your `acceptEditsApproval` setting (`Ask for each request` by default). |
 | Permissions | **Auto** | Antigravity reviews its own tool calls and asks you to approve escalations in BB. Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review. |
 | Permissions | **BB's own tools** | In every mode, calls to tools on BB's unambiguous `bb-bridge` MCP server (such as `check_ui` and enabled plugins' dynamic tools) run without a prompt, as in Claude Code threads. Other MCP tools still follow your permission mode (prompting in Accept edits and Auto, auto-approving in Full access). |
-| Permissions | **Project rules** | When an existing Antigravity project matches the folder of the thread's BB project, the thread applies that project's `allow`, `ask`, and `deny` rules on top of your global rules (including in worktrees and after directory moves). Projects without a matching Antigravity project stay on `default-cli-project` with no extra files created. Create or edit a project with `agy --new-project` / `agy --project <name>` and `/permissions` (**Project** scope). |
+| Permissions | **Project rules** | When an existing Antigravity project matches the folder of the thread's BB project, the thread applies that project's `allow`, `ask`, and `deny` rules on top of your global rules (including in worktrees and after directory moves). Folders without a matching Antigravity project share the rules of `default-cli-project`; turn on `createProjects` to give each BB project folder its own project. Edit project rules in Antigravity desktop, or with `agy --project <id>` and `/permissions` (**Project** scope). |
 | Permissions | **Full access** | Auto-approves ACP permission requests, including requests to run outside the CLI sandbox. When `subagentsDisabled` is on, native subagent tools are still denied while non-subagent tools stay auto-approved. |
 
 Plan is behavioral guidance. It does not enforce read-only access. The plugin hides the CLI's raw mode picker.
@@ -188,8 +188,9 @@ Configure plugin settings under **Settings -> Installed plugins -> Antigravity P
 | `subagentsDisabled` | `false` | Disables Antigravity's built-in subagent tools in every permission mode (including Full access) so agents delegate via visible BB child threads instead. Does not affect `/swarm`. |
 | `acceptEditsApproval` | `"ask"` | Controls Accept edits approval prompts on new turns: `ask` (ask for each request), `auto-in-sandbox` (auto-approve in sandbox, still ask on sandbox escape), or `auto-all` (auto-approve all requests). |
 | `sandbox` | `false` | Passes `--sandbox` on new threads instead of inheriting your CLI default. |
+| `createProjects` | `false` | Creates an Antigravity project for the folder of a BB project when a thread starts or resumes and no project lists that folder. The new project starts with a copy of the `default-cli-project` rules; later edits to either project stay separate. |
 
-Below those five toggles, the **Built-in Antigravity coexistence** section shows whether BB's built-in `acp-antigravity` provider is enabled alongside your open built-in thread count, with a one-click **Disable built-in** / **Re-enable built-in** button synchronized with BB's **Settings -> Providers**.
+Below those six settings, the **Built-in Antigravity coexistence** section shows whether BB's built-in `acp-antigravity` provider is enabled alongside your open built-in thread count, with a one-click **Disable built-in** / **Re-enable built-in** button synchronized with BB's **Settings -> Providers**.
 
 ## Known limits and troubleshooting
 

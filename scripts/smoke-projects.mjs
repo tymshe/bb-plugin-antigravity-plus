@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AGY_ACP_PROXY_FLAG } from '../acp-proxy.ts';
-import { BB_ANTIGRAVITY_PROJECT_DIR_ENV } from '../agy-projects.ts';
+import { BB_ANTIGRAVITY_CREATE_PROJECT_ENV, BB_ANTIGRAVITY_PROJECT_DIR_ENV } from '../agy-projects.ts';
 
 const COMMAND = 'mkdir smoke-ran';
 
@@ -35,7 +35,7 @@ async function startModel(results) {
   return server;
 }
 
-async function withProxy(command, { geminiDir, folder, port }, run) {
+async function withProxy(command, { geminiDir, folder, port, create = false }, run) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('BB_')));
   const child = spawn(process.execPath, [
     '--experimental-strip-types', fileURLToPath(new URL('../host.ts', import.meta.url)), AGY_ACP_PROXY_FLAG,
@@ -48,6 +48,7 @@ async function withProxy(command, { geminiDir, folder, port }, run) {
       GEMINI_API_KEY: 'smoke',
       GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${port}`,
       [BB_ANTIGRAVITY_PROJECT_DIR_ENV]: folder,
+      ...(create ? { [BB_ANTIGRAVITY_CREATE_PROJECT_ENV]: '1' } : {}),
     },
     stdio: ['pipe', 'pipe', 'ignore'],
     shell: false,
@@ -127,6 +128,26 @@ export async function checkProjectRules(command) {
     }
     assert.equal(existsSync(join(folder, 'smoke-ran')), false, 'agy ran a command that the project denies.');
     console.log('Existing project lookup and project deny rule passed.');
+
+    const other = join(root, 'other');
+    mkdirSync(other);
+    const defaultFile = join(projects, 'default-cli-project.json');
+    const defaultProject = { id: 'default-cli-project', name: 'CLI Project', projectResources: {} };
+    writeFileSync(defaultFile, JSON.stringify({ ...defaultProject, permissionGrants: { permissionGrants: { deny: [`command(${COMMAND})`] } } }));
+    const before = readdirSync(projects);
+    for (const rules of ['copied', 'own']) {
+      results.length = 0;
+      await withProxy(command, { ...options, folder: other, create: true }, async ({ request, permissions }) => {
+        const opened = await request('session/new', { ...session, cwd: other });
+        await request('session/prompt', { sessionId: opened.sessionId, prompt });
+        assert.equal(permissions.length, 0, `agy ignored the ${rules} deny rule of the created project and asked for the command.`);
+        assert.ok(results.length > 0, 'agy did not process the command in the created project.');
+      });
+      assert.equal(readdirSync(projects).length, before.length + 1, 'The proxy must create exactly one project for the folder.');
+      writeFileSync(defaultFile, JSON.stringify(defaultProject));
+    }
+    assert.equal(existsSync(join(other, 'smoke-ran')), false, 'agy ran a command that the created project denies.');
+    console.log('Project creation with the default rules passed.');
   } finally {
     model.closeAllConnections();
     model.close();

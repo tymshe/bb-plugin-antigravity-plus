@@ -1,6 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BoundedMap } from "./runtime-primitives.ts";
-import { BB_ANTIGRAVITY_PROJECT_DIR_ENV, BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV } from "./agy-projects.ts";
+import {
+  BB_ANTIGRAVITY_CREATE_PROJECT_ENV,
+  BB_ANTIGRAVITY_PROJECT_DIR_ENV,
+  BB_ANTIGRAVITY_PROJECT_LOOKUP_FAILED_ENV,
+} from "./agy-projects.ts";
 import { registerAntigravityAuthReload, type ProviderEnvContext, type ProviderEnvEntry } from "./auth-reload.ts";
 import {
   builtinProviderRpcContract,
@@ -93,7 +97,17 @@ export default async function antigravity(bb: BbPluginApi) {
   registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
-    contributeEnv: context => projectDirEnv(bb, context, projectDirCache),
+    contributeEnv: async context => {
+      const entries = await projectDirEnv(bb, context, projectDirCache);
+      if (!entries.some(entry => entry.name === BB_ANTIGRAVITY_PROJECT_DIR_ENV)) return entries;
+      if ((await pluginSettings.get()).createProjects !== true) return entries;
+      return [...entries, {
+        name: BB_ANTIGRAVITY_CREATE_PROJECT_ENV,
+        value: "1",
+        reason: "Create the Antigravity project of this BB project's folder when there is none",
+        recordValue: true,
+      }];
+    },
   });
   registerBuiltinProviderCoexistence(bb);
   bb.onDispose?.(() => {
@@ -249,7 +263,7 @@ export default async function antigravity(bb: BbPluginApi) {
     });
   }
 
-  bb.settings.define({
+  const pluginSettings = bb.settings.define({
     autoOpenSwarmBoard: {
       type: "boolean",
       label: "Auto-open the Swarm tab when a swarm starts",
@@ -284,6 +298,12 @@ export default async function antigravity(bb: BbPluginApi) {
       type: "boolean",
       label: "Force CLI terminal sandbox on new threads",
       description: "Pass --sandbox to agy on new threads instead of inheriting your CLI default. Requires a supported OS; Full access can still approve commands outside the sandbox.",
+      default: false,
+    },
+    createProjects: {
+      type: "boolean",
+      label: "Create Antigravity projects for BB projects",
+      description: "Give each BB project folder its own Antigravity project on its next thread start or resume, with a copy of your default project's rules. When off, folders without a project share the default project's rules.",
       default: false,
     },
   });
