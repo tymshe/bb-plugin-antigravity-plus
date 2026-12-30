@@ -124,6 +124,10 @@ const SERVER_UNAVAILABLE_CUE_PATTERN =
 const HTTP_UNAVAILABLE_CODE_PATTERN =
   /(?<!\bexit(?:ed\s+with)?\s+)\b(?:status\s+code|code|http(?:\/[\d.]+)?|status)\s*[:=]?\s*(500|502|503|504)\b/i;
 const EXECUTOR_INIT_ERROR_PATTERN = /^⚠️?\s*(?:failed to construct executor|agent executor error):\s*\S/;
+const WORKER_EXITED_ERROR_PATTERN =
+  /^(?:[^:\n]{1,80}:\s*)?(?:⚠️?\s*)?the\s+\S+(?:\s+\S+)?\s+process\s+serving\s+this\s+session\s+exited\s+unexpectedly\b/i;
+const LOST_SESSION_NOT_FOUND_PATTERN =
+  /^(?:[^:\n]{1,80}:\s*)?session\s+not\s+found:\s*[^\s:]+(?:\s*$|:)/i;
 const UNAVAILABLE_GRPC_STATUSES: ReadonlySet<string> = new Set([
   "UNAVAILABLE",
   "INTERNAL",
@@ -279,6 +283,33 @@ function toTerminalNotice(classified: ClassifiedGrpcNotice): TerminalNotice {
     : { kind: "api-error", ...classified.notice };
 }
 
+function firstTrimmedErrorLine(text: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_NOTICE_LENGTH) return null;
+  const lineEnd = trimmed.indexOf("\n");
+  return lineEnd === -1 ? trimmed : trimmed.slice(0, lineEnd);
+}
+
+/**
+ * Matches agy's `--process-per-session` router error when the child worker hosting a live session
+ * exits unexpectedly while `acp-front` stays alive and evicts the session from memory.
+ */
+export function isWorkerExitedErrorMessage(text: string): boolean {
+  const firstLine = firstTrimmedErrorLine(text);
+  return firstLine !== null && WORKER_EXITED_ERROR_PATTERN.test(firstLine);
+}
+
+/**
+ * Matches an active-session error indicating `acp-front` lost its worker or evicted the session
+ * (`The ... process serving this session exited unexpectedly` or `Session not found: <id>`).
+ * Excludes foreign-app restore rejections (`Session not found: <id> belongs to another app...`).
+ */
+export function isLostSessionErrorMessage(text: string): boolean {
+  const firstLine = firstTrimmedErrorLine(text);
+  if (firstLine === null) return false;
+  return WORKER_EXITED_ERROR_PATTERN.test(firstLine) || LOST_SESSION_NOT_FOUND_PATTERN.test(firstLine);
+}
+
 /** agy's quota notice in an assistant message, or null when the message is anything else. */
 export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | null {
   const message = text.trim();
@@ -409,7 +440,7 @@ interface ThreadState {
 
 type Delta = { kind?: unknown; channel?: unknown; text?: unknown; status?: unknown; [key: string]: unknown };
 
-export type QuotaTurnOutcome = "healthy" | "executor-error";
+export type QuotaTurnOutcome = "healthy" | "executor-error" | "session-lost";
 
 export interface QuotaLimitTrackerOptions {
   now?: () => number;
@@ -480,10 +511,34 @@ export function createQuotaLimitTracker(options: QuotaLimitTrackerOptions = {}) 
       case "session.ended":
         threads.delete(threadId);
         return undefined;
+      case "provider.error": {
+        const detail = typeof delta.detail === "string" ? delta.detail : "";
+        const message = typeof delta.message === "string" ? delta.message : "";
+        if (
+          (detail.length > 0 && isLostSessionErrorMessage(detail)) ||
+          (message.length > 0 && isLostSessionErrorMessage(message))
+        ) {
+          threads.delete(threadId);
+          onTurnOutcome?.(threadId, "session-lost");
+        }
+        return undefined;
+      }
       case "turn.boundary": {
         const lastMessage = threads.get(threadId)?.lastMessage ?? "";
         threads.delete(threadId);
-        if (delta.status !== "completed") return undefined;
+        if (delta.status !== "completed") {
+          const errorMessage =
+            delta.status === "failed" &&
+            delta.error &&
+            typeof delta.error === "object" &&
+            typeof (delta.error as { message?: unknown }).message === "string"
+              ? (delta.error as { message: string }).message
+              : "";
+          if (errorMessage.length > 0 && isLostSessionErrorMessage(errorMessage)) {
+            onTurnOutcome?.(threadId, "session-lost");
+          }
+          return undefined;
+        }
         const notice = parseTerminalNotice(lastMessage, now());
         if (notice === null) {
           onTurnOutcome?.(threadId, "healthy");

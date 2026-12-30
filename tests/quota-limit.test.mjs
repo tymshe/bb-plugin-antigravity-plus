@@ -681,3 +681,76 @@ test('createQuotaLimitTracker reports healthy and executor-error turn outcomes w
     ['thr_b', 'healthy'],
   ]);
 });
+
+test('createQuotaLimitTracker reports session-lost outcomes for agy worker-exit and lost-session errors without matching foreign-app or prose messages', () => {
+  const outcomes = [];
+  const tracker = createQuotaLimitTracker({
+    now: () => 10_000,
+    onTurnOutcome: (threadId, outcome) => outcomes.push([threadId, outcome]),
+  });
+
+  // Exact provider.error deltas emitted by BB's ACP bridge when agy's worker crashes or acp-front loses a session.
+  tracker.processDeltas('thr_w1', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: 'The Antigravity process serving this session exited unexpectedly',
+    settlesTurn: true,
+  }]);
+  tracker.processDeltas('thr_w2', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: 'Internal error: The Antigravity process serving this session exited unexpectedly',
+    settlesTurn: true,
+  }]);
+  tracker.processDeltas('thr_w3', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: 'Session not found: 264347a7-96c5-47ef-af40-49ec322d9e41',
+    settlesTurn: true,
+  }]);
+  // Compaction failure carries the error on a failed turn.boundary.
+  tracker.processDeltas('thr_w4', [{
+    kind: 'turn.boundary',
+    status: 'failed',
+    error: { message: 'The Antigravity process serving this session exited unexpectedly' },
+  }]);
+  tracker.processDeltas('thr_w5', [{
+    kind: 'turn.boundary',
+    status: 'failed',
+    error: { message: 'Session not found: 79b75e1e-14a0-4341-afb1-4c6304c62753' },
+  }]);
+
+  // Negative controls: foreign-app session error, generic errors, and assistant prose must NOT trigger session-lost.
+  tracker.processDeltas('thr_foreign', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: 'Session not found: 264347a7-96c5-47ef-af40-49ec322d9e41 belongs to another app (app data dir "other") and cannot be loaded or resumed here',
+    settlesTurn: true,
+  }]);
+  tracker.processDeltas('thr_generic', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: 'Command failed with exit code 2',
+    settlesTurn: true,
+  }]);
+  tracker.processDeltas('thr_prose', [
+    { kind: 'item.textDelta', channel: 'agentMessage', text: 'The Antigravity process serving this session exited unexpectedly' },
+    { kind: 'item.textClose', channel: 'agentMessage', text: 'The Antigravity process serving this session exited unexpectedly' },
+    { kind: 'turn.boundary', status: 'completed' },
+  ]);
+  tracker.processDeltas('thr_prose2', [
+    { kind: 'item.textDelta', channel: 'agentMessage', text: 'Session not found: 264347a7-96c5-47ef-af40-49ec322d9e41' },
+    { kind: 'item.textClose', channel: 'agentMessage', text: 'Session not found: 264347a7-96c5-47ef-af40-49ec322d9e41' },
+    { kind: 'turn.boundary', status: 'completed' },
+  ]);
+
+  assert.deepEqual(outcomes, [
+    ['thr_w1', 'session-lost'],
+    ['thr_w2', 'session-lost'],
+    ['thr_w3', 'session-lost'],
+    ['thr_w4', 'session-lost'],
+    ['thr_w5', 'session-lost'],
+    ['thr_prose', 'healthy'],
+    ['thr_prose2', 'healthy'],
+  ]);
+});

@@ -5345,3 +5345,499 @@ test('real host bridge forwards autoCompactOverride, lets bb machine env overrid
     );
   }
 });
+
+test('AgyAcpProxy normalizes active-session worker-exit errors to -32002 without touching restore, new, or ordinary errors', () => {
+  const { proxy, toAgent, toClient } = harness();
+  proxy.fromClient(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  proxy.fromAgent(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.6' } } }));
+
+  proxy.fromClient(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } }));
+  proxy.fromAgent(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { sessionId: 'sess-worker-exit' } }));
+
+  // 1. Active session/prompt worker-exit error becomes -32002 with original message preserved.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 3, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'do work' }] },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 3,
+    error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
+  }));
+  const promptErr = toClient.at(-1);
+  assert.equal(promptErr.id, 3);
+  assert.equal(promptErr.error?.code, -32002);
+  assert.equal(promptErr.error?.message, 'The Antigravity process serving this session exited unexpectedly');
+
+  // 2. /compact worker-exit error also becomes -32002.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 4, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: '/compact' }] },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 4,
+    error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
+  }));
+  assert.equal(toClient.at(-1).error?.code, -32002);
+
+  // 3. session/set_config_option worker-exit error becomes -32002.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 5, method: 'session/set_config_option',
+    params: { sessionId: 'sess-worker-exit', configId: 'model', value: 'gemini-4-neon' },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 5,
+    error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
+  }));
+  assert.equal(toClient.at(-1).error?.code, -32002);
+
+  // 4. Worker-exit crash during cancelled turn with in-flight steer must surface -32002 instead of swallowing as clean cancel.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 6, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'long task' }] },
+  }));
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 7, method: '_session/steering',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'redirect' }] },
+  }));
+  const steerAgentId = toAgent.at(-1).id;
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-worker-exit' },
+  }));
+  proxy.fromAgent(JSON.stringify({ jsonrpc: '2.0', id: 6, result: { stopReason: 'cancelled' } }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: steerAgentId,
+    error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
+  }));
+  const cancelCrashReply = toClient.find(m => m.id === 6);
+  assert.equal(cancelCrashReply?.error?.code, -32002, 'worker crash during cancel must not be swallowed behind cancelled fallback');
+
+  // 5. Ordinary -32603 errors and session/resume errors keep their original code.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 8, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'normal error' }] },
+  }));
+  proxy.fromAgent(JSON.stringify({ jsonrpc: '2.0', id: 8, error: { code: -32603, message: 'temporary server failure' } }));
+  assert.equal(toClient.at(-1).error?.code, -32603);
+
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 9, method: 'session/resume',
+    params: { sessionId: 'sess-worker-exit', cwd: '/tmp', mcpServers: [] },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 9,
+    error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
+  }));
+  assert.equal(toClient.at(-1).error?.code, -32603, 'session/resume error code must not be rewritten');
+});
+
+test('coordinator arms guarded session-lost rebuilds even while rebuilt-unproven or omitting envVars and fails closed when unstageable', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'agy-session-lost-coord-'));
+  try {
+    const wrappedSpec = { displayName: 'Antigravity', command: process.execPath, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, '/usr/local/bin/agy', 'acp'], env: {} };
+    const directSpec = { displayName: 'Antigravity', command: '/usr/local/bin/agy', args: ['acp'], env: {} };
+    const coord = createSessionInstructionsCoordinator({
+      resolveAppDataDir: () => '/tmp/app',
+      readAuthStateStamp: () => 'auth-1',
+      resolveBinaryPath: () => '/usr/local/bin/agy',
+      readBinaryStamp: () => 'bin:1:1:1',
+    });
+
+    // Start proxied thread with caller envVars.
+    const startReq = {
+      id: 1,
+      method: 'thread/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl', CUSTOM: '1' }, instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(startReq, stateDir), undefined);
+    coord.processStdoutMessage({ id: 1, result: { providerThreadId: 'sess-sl' } });
+
+    // Trigger an executor-error rebuild first so recoveryState becomes 'rebuilt-unproven'.
+    coord.recordTurnOutcome('thr_sl', 'executor-error');
+    const execTurn = {
+      id: 2,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl', CUSTOM: '1' }, instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(execTurn, stateDir), undefined);
+    assert.equal(execTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:1:1:1|rec:1');
+    coord.processStdoutMessage({ id: 2, result: { turnId: 't-exec' } });
+
+    // While still 'rebuilt-unproven', a worker crash ('session-lost') MUST still arm a guarded rebuild.
+    coord.recordTurnOutcome('thr_sl', 'session-lost');
+
+    // If staging fails (e.g. disk full / missing stateDir), fail closed instead of letting BB rebuild unguarded.
+    const unstageableTurn = {
+      id: 3,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl', CUSTOM: '1' }, instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    const stageErr = coord.handleInboundRequest(unstageableTurn, undefined);
+    assert.ok(stageErr && stageErr.id === 3, 'unstageable session-lost turn/start must fail closed');
+    assert.match(stageErr.message, /restore guard/i);
+
+    // Retry once stateDir is writable: must still be armed, bump rec:2, and stage requireRestore: true.
+    const recoveredTurn = {
+      id: 4,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl', CUSTOM: '1' }, instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(recoveredTurn, stateDir), undefined);
+    assert.equal(recoveredTurn.params.options.envVars[BB_ANTIGRAVITY_WORKER_STATE_ENV], 'bin:1:1:1|rec:2');
+    const pending1 = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_sl.json'), 'utf8'));
+    assert.equal(pending1.requireRestore, true);
+    assert.match(pending1.instructions ?? '', /Stay safe\./);
+    coord.processStdoutMessage({ id: 4, result: { turnId: 't-rec' } });
+
+    // Session-lost followed by turn/start that omits caller envVars (canApplyHostState === false):
+    // must STILL stage requireRestore: true without clobbering envVars, and fail closed if unstageable.
+    coord.recordTurnOutcome('thr_sl', 'session-lost');
+    const omittedUnstageable = {
+      id: 5,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.ok(coord.handleInboundRequest(omittedUnstageable, undefined), 'omitted-envVars session-lost must fail closed when unstageable');
+
+    const omittedRecover = {
+      id: 6,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(omittedRecover, stateDir), undefined);
+    assert.equal(omittedRecover.params.options.envVars, undefined, 'must not synthesize partial envVars over caller env');
+    const pending2 = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_sl.json'), 'utf8'));
+    assert.equal(pending2.requireRestore, true, 'omitted-envVars session-lost must still stage requireRestore');
+    coord.processStdoutMessage({ id: 6, result: { turnId: 't-omit' } });
+
+    // Direct unproxied worker degrades safely without throwing a restore-guard error.
+    const directStart = {
+      id: 7,
+      method: 'thread/start',
+      params: {
+        threadId: 'thr_sl_direct',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl_direct' }, providerOptions: { acpLaunchSpec: directSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(directStart, stateDir), undefined);
+    coord.processStdoutMessage({ id: 7, result: { providerThreadId: 'sess-sl-direct' } });
+    coord.recordTurnOutcome('thr_sl_direct', 'session-lost');
+    const directTurn = {
+      id: 8,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl_direct',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl_direct' }, providerOptions: { acpLaunchSpec: directSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(directTurn, stateDir), undefined, 'direct unproxied worker must degrade without error');
+    assert.equal(existsSync(join(stateDir, 'pending', 'thr_sl_direct.json')), false);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('real host bridge auto-recovers zombie acp-front worker exits with requireRestore across consecutive crashes, failed resumes, omitted envVars, and config errors', { skip: process.platform === 'win32', timeout: 45_000 }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+
+  // Part 1: Consecutive worker crashes inside zombie acp-front (Spawn 1 and Spawn 2 crash while staying alive).
+  // Every retry rebuilds cleanly via session/resume with staged instructions instead of hitting "Session not found".
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-zombie-consecutive.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_ZOMBIE_FRONT: '1,2' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_zombie_consec');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_consec' }, instructions: 'Preserve zombie history.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+        assert.equal(launches().length, 1);
+
+        // Turn 1 crashes Spawn 1's child worker (front stays alive).
+        const from1 = messages.length;
+        const t1 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmba222222',
+          input: [{ type: 'text', text: 'turn 1' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_consec' }, instructions: 'Preserve zombie history.' },
+        });
+        assert.ok(t1.result, JSON.stringify(t1));
+        const err1 = await waitFor(m =>
+          messages.indexOf(m) >= from1 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'provider.error' && d.settlesTurn === true),
+        );
+        assert.match(err1.params.deltas.find(d => d.kind === 'provider.error')?.detail ?? '', /exited unexpectedly/i);
+
+        // Turn 2 rebuilds onto Spawn 2 (never hitting Session not found on Spawn 1), then Spawn 2 crashes too.
+        const from2 = messages.length;
+        const t2 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmba222223',
+          input: [{ type: 'text', text: 'pls continue' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_consec' }, instructions: 'Preserve zombie history.' },
+        });
+        assert.ok(t2.result, JSON.stringify(t2));
+        const err2 = await waitFor(m =>
+          messages.indexOf(m) >= from2 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'provider.error' && d.settlesTurn === true),
+        );
+        assert.equal(launches().length, 2, 'turn 2 must rebuild off zombie Spawn 1');
+        assert.match(err2.params.deltas.find(d => d.kind === 'provider.error')?.detail ?? '', /exited unexpectedly/i);
+        assert.doesNotMatch(err2.params.deltas.find(d => d.kind === 'provider.error')?.detail ?? '', /Session not found/i);
+
+        // Turn 3 rebuilds onto Spawn 3 even though Spawn 2 never completed a healthy turn, and succeeds.
+        const from3 = messages.length;
+        const t3 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmba222224',
+          input: [{ type: 'text', text: 'pls continue again' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_consec' }, instructions: 'Preserve zombie history.' },
+        });
+        assert.ok(t3.result, JSON.stringify(t3));
+        const end3 = await waitFor(m =>
+          messages.indexOf(m) >= from3 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end3.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed');
+        assert.equal(launches().length, 3, 'turn 3 must rebuild off zombie Spawn 2');
+        const replyText3 = messages
+          .slice(from3)
+          .flatMap(m => (m.method === 'thread/delta' ? m.params?.deltas ?? [] : []))
+          .filter(d => d.kind === 'item.textDelta' && d.channel === 'agentMessage')
+          .map(d => d.text)
+          .join('');
+        assert.equal(replyText3, 'healthy-spawn-3');
+
+        const recorded = readRecorded();
+        assert.equal(recorded.filter(m => m.method === 'session/new').length, 1, 'recovery must never start an empty session/new');
+        const restored = recorded.filter(m => m.method === 'session/load' && m.params?.sessionId === sessionId);
+        assert.equal(restored.length, 2, 'both Spawn 2 and Spawn 3 must restore the existing conversation');
+        assert.ok(
+          restored.every(m => String(m.params?._meta?.antigravity?.systemPrompt?.append ?? '').includes('Preserve zombie history.')),
+          'every recovered spawn must receive staged instructions',
+        );
+      },
+    );
+  }
+
+  // Part 2: Disk still full / failing session/resume on Spawn 2 refuses silent session/new fallback, then Spawn 3 recovers.
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-zombie-fail-resume.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_ZOMBIE_FRONT: '1', AGY_TEST_FAIL_RESUME_SPAWNS: '2' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_zombie_fail_resume');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_fail_resume' }, instructions: 'Keep history.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        const from1 = messages.length;
+        const t1 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbb222222',
+          input: [{ type: 'text', text: 'crash 1' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_fail_resume' }, instructions: 'Keep history.' },
+        });
+        assert.ok(t1.result, JSON.stringify(t1));
+        await waitFor(m =>
+          messages.indexOf(m) >= from1 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'provider.error' && d.settlesTurn === true),
+        );
+
+        // Turn 2: Spawn 2 fails session/resume -> requireRestore MUST refuse session/new!
+        const t2 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbb222223',
+          input: [{ type: 'text', text: 'retry while disk full' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_fail_resume' }, instructions: 'Keep history.' },
+        });
+        assert.ok(t2.error, `failing resume during zombie recovery must refuse silent session/new: ${JSON.stringify(t2)}`);
+        assert.match(t2.error.message, /Could not restore the existing Antigravity conversation/i);
+        assert.equal(launches().length, 2);
+
+        // Turn 3: disk freed -> Spawn 3 resumes cleanly and completes.
+        const from3 = messages.length;
+        const t3 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbb222224',
+          input: [{ type: 'text', text: 'retry after disk freed' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_fail_resume' }, instructions: 'Keep history.' },
+        });
+        assert.ok(t3.result, JSON.stringify(t3));
+        const end3 = await waitFor(m =>
+          messages.indexOf(m) >= from3 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end3.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed');
+        assert.equal(readRecorded().filter(m => m.method === 'session/new').length, 1, 'failed recovery resume must never fall back to session/new');
+      },
+    );
+  }
+
+  // Part 3: Thread launched with caller envVars whose retry turn/start omits envVars still rebuilds with requireRestore.
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-zombie-omit-env.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_ZOMBIE_FRONT: '1', AGY_TEST_FAIL_RESUME_SPAWNS: '2' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_zombie_omit_env');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_omit_env', CUSTOM_KEY: '1' }, instructions: 'Keep omitted env.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        const from1 = messages.length;
+        const t1 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbc222222',
+          input: [{ type: 'text', text: 'crash 1' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_omit_env', CUSTOM_KEY: '1' }, instructions: 'Keep omitted env.' },
+        });
+        assert.ok(t1.result, JSON.stringify(t1));
+        await waitFor(m =>
+          messages.indexOf(m) >= from1 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'provider.error' && d.settlesTurn === true),
+        );
+
+        // Turn 2 omits envVars while Spawn 2 fails resume -> must STILL trigger rebuild via -32002 AND fail closed via requireRestore!
+        const t2 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbc222223',
+          input: [{ type: 'text', text: 'retry without envVars' }],
+          options: { ...base.options, instructions: 'Keep omitted env.' },
+        });
+        assert.ok(t2.error, `omitted-envVars retry with failing resume must fail closed: ${JSON.stringify(t2)}`);
+        assert.match(t2.error.message, /Could not restore the existing Antigravity conversation/i);
+        assert.equal(launches().length, 2, 'proxy -32002 must trigger BB lost-session rebuild even when envVars are omitted');
+
+        // Turn 3 (still omitting envVars) resumes cleanly on Spawn 3.
+        const from3 = messages.length;
+        const t3 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbc222224',
+          input: [{ type: 'text', text: 'retry 3 without envVars' }],
+          options: { ...base.options, instructions: 'Keep omitted env.' },
+        });
+        assert.ok(t3.result, JSON.stringify(t3));
+        const end3 = await waitFor(m =>
+          messages.indexOf(m) >= from3 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end3.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed');
+        assert.equal(readRecorded().filter(m => m.method === 'session/new').length, 1);
+      },
+    );
+  }
+
+  // Part 4: Idle zombie acp-front failing session/set_config_option during turn/start JSON-RPC reply.
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-zombie-config.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_ZOMBIE_CONFIG_CRASH: '1', AGY_TEST_FAIL_RESUME_SPAWNS: '2' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_zombie_config');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_config' }, instructions: 'Keep config history.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        // Turn 1 hits session/set_config_option error on zombie Spawn 1 (turn/start itself returns JSON-RPC error).
+        const t1 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbd222222',
+          input: [{ type: 'text', text: 'change model' }],
+          options: {
+            ...base.options,
+            envVars: { BB_THREAD_ID: 'thr_zombie_config' },
+            instructions: 'Keep config history.',
+            model: 'zombie-model',
+          },
+        });
+        assert.ok(t1.error, `expected turn/start config error: ${JSON.stringify(t1)}`);
+        assert.match(t1.error.message, /exited unexpectedly/i);
+
+        // Turn 2 rebuilds onto Spawn 2 with requireRestore (fails closed because Spawn 2 resume fails).
+        const t2 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbd222223',
+          input: [{ type: 'text', text: 'retry while resume fails' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_config' }, instructions: 'Keep config history.' },
+        });
+        assert.ok(t2.error, `failing resume after config zombie error must fail closed: ${JSON.stringify(t2)}`);
+        assert.match(t2.error.message, /Could not restore the existing Antigravity conversation/i);
+        assert.equal(launches().length, 2);
+
+        // Turn 3 recovers cleanly on Spawn 3.
+        const from3 = messages.length;
+        const t3 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbd222224',
+          input: [{ type: 'text', text: 'recover now' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_config' }, instructions: 'Keep config history.' },
+        });
+        assert.ok(t3.result, JSON.stringify(t3));
+        const end3 = await waitFor(m =>
+          messages.indexOf(m) >= from3 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end3.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed');
+        assert.equal(readRecorded().filter(m => m.method === 'session/new').length, 1);
+      },
+    );
+  }
+});

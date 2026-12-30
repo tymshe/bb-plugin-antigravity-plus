@@ -12,7 +12,7 @@ import { BoundedMap, BoundedSet, sanitizeSubprocessEnv } from "./runtime-primiti
 import { readSwarmBoard, readSwarmScreenshot } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
-import { createQuotaLimitTracker } from "./quota-limit.ts";
+import { createQuotaLimitTracker, isLostSessionErrorMessage } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
@@ -592,6 +592,12 @@ function commitPendingPolicyRequest(requestId: string | number): void {
   applyHostThreadMetadataInput(accepted.threadId, accepted.metadata);
 }
 
+function peekPendingPolicyRequest(requestId: string | number): PendingPolicyRequest | undefined {
+  const threadId = pendingPolicyThreadByRequestId.get(requestId);
+  if (threadId === undefined) return undefined;
+  return pendingPolicyRequestsByThread.get(threadId)?.find(entry => entry.id === requestId);
+}
+
 /** Drops a single rejected, throwing, or evicted pending policy entry without touching accepted state. */
 function discardPendingPolicyRequest(requestId: string | number): void {
   const threadId = pendingPolicyThreadByRequestId.get(requestId);
@@ -626,6 +632,7 @@ function processBridgeOutputLine(line: string): string[] {
   const profileChanged = getProfileBindings().processStdoutMessage(message);
   let teardownDeltaLines: string[] = [];
   let modelListChanged = false;
+  let failedTurnStartThreadId: string | undefined;
   if (
     message &&
     !message.method &&
@@ -633,6 +640,14 @@ function processBridgeOutputLine(line: string): string[] {
     ("result" in message || "error" in message)
   ) {
     if (message.error) {
+      const pendingPolicy = peekPendingPolicyRequest(message.id);
+      if (
+        pendingPolicy?.method === "turn/start" &&
+        typeof message.error.message === "string" &&
+        isLostSessionErrorMessage(message.error.message)
+      ) {
+        failedTurnStartThreadId = pendingPolicy.threadId;
+      }
       discardPendingPolicyRequest(message.id);
     } else {
       commitPendingPolicyRequest(message.id);
@@ -651,6 +666,9 @@ function processBridgeOutputLine(line: string): string[] {
     }
   }
   getSessionInstructions().processStdoutMessage(message);
+  if (failedTurnStartThreadId !== undefined) {
+    getSessionInstructions().recordTurnOutcome(failedTurnStartThreadId, "session-lost");
+  }
   recordNativeModes(message);
   const modesChanged = presentModeControlMessage(message);
   const descriptionsChanged = applyThreadCommandDescriptionMessage(message, commandDescriptionsThreads);

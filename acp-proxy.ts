@@ -84,6 +84,7 @@ import {
   readAgyBinaryStamp,
 } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
+import { isWorkerExitedErrorMessage, type QuotaTurnOutcome } from "./quota-limit.ts";
 import {
   extractMessageSummaryLine,
   isBlockedStatusMessage,
@@ -104,6 +105,7 @@ const INTERNAL_ID_PREFIX = "bb-agy-acp-proxy:";
 const DENIED_PERMISSION_FOLLOW_UP =
   "Your last tool call was denied, so it did not run. Do not retry it or work around it. " +
   "Tell the user in one or two sentences what you were trying to do and what they need to approve or do themselves, then stop.";
+const ACP_RESOURCE_NOT_FOUND_CODE = -32002;
 const ACP_SESSION_BUSY_ERROR_CODE = -32003;
 /** The MCP server bb's ACP bridge serves BB's own tools from; agy names them `mcp_<server>_<tool>`. */
 const BB_BRIDGE_MCP_SERVER = "bb-bridge";
@@ -502,9 +504,32 @@ function formatWorkerState(binaryStamp: string | undefined, recoveryEpoch: numbe
   return parts.length > 0 ? parts.join("|") : undefined;
 }
 
-function applyTurnOutcome(state: LiveThreadState, outcome: "healthy" | "executor-error"): void {
+function isWorkerExitedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { message?: unknown; data?: unknown };
+  const candidates: string[] = [];
+  if (typeof record.message === "string") candidates.push(record.message);
+  if (typeof record.data === "string") {
+    candidates.push(record.data);
+  } else if (record.data && typeof record.data === "object") {
+    const data = record.data as { details?: unknown; message?: unknown };
+    if (typeof data.details === "string") candidates.push(data.details);
+    if (typeof data.message === "string") candidates.push(data.message);
+  }
+  return candidates.some(text => isWorkerExitedErrorMessage(text));
+}
+
+function normalizeWorkerExitedError(error: Json): Json {
+  if (error.code === ACP_RESOURCE_NOT_FOUND_CODE || !isWorkerExitedError(error)) return error;
+  return { ...error, code: ACP_RESOURCE_NOT_FOUND_CODE };
+}
+
+function applyTurnOutcome(state: LiveThreadState, outcome: QuotaTurnOutcome): void {
   if (outcome === "healthy") {
     state.recoveryState = "idle";
+    state.sessionLost = false;
+  } else if (outcome === "session-lost") {
+    state.sessionLost = true;
   } else if (state.recoveryState === "idle") {
     state.recoveryState = "pending-rebuild";
   }
@@ -553,6 +578,7 @@ interface LiveThreadState {
   binaryStamp: string | undefined;
   recoveryEpoch: number;
   recoveryState: ExecutorRecoveryState;
+  sessionLost: boolean;
   workerState: string | undefined;
   compactOverride: string | undefined;
   restoreRequired: boolean;
@@ -708,6 +734,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           binaryStamp,
           recoveryEpoch: 0,
           recoveryState: "idle",
+          sessionLost: false,
           workerState,
           compactOverride,
           restoreRequired: false,
@@ -756,6 +783,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           binaryStamp,
           recoveryEpoch: 0,
           recoveryState: "idle",
+          sessionLost: false,
           workerState,
           compactOverride,
           restoreRequired: false,
@@ -802,6 +830,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
                 binaryStamp: observedBinaryStamp,
                 recoveryEpoch: 0,
                 recoveryState: "idle",
+                sessionLost: false,
                 workerState,
                 compactOverride: observedCompactOverride,
                 restoreRequired: false,
@@ -822,7 +851,9 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           live.binaryStamp !== undefined &&
           observedBinaryStamp !== undefined &&
           observedBinaryStamp !== live.binaryStamp;
-        const recoveryRequested = canApplyHostState && live.recoveryState === "pending-rebuild";
+        const sessionLostRecovery = live.sessionLost && live.proxied;
+        const executorRecoveryRequested = canApplyHostState && live.recoveryState === "pending-rebuild";
+        const recoveryRequested = executorRecoveryRequested || (canApplyHostState && sessionLostRecovery);
         const nextBinaryStamp = authChanged || binaryChanged ? (observedBinaryStamp ?? live.binaryStamp) : live.binaryStamp;
         const nextRecoveryEpoch = recoveryRequested ? live.recoveryEpoch + 1 : live.recoveryEpoch;
         const nextWorkerState = formatWorkerState(nextBinaryStamp, nextRecoveryEpoch);
@@ -842,7 +873,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
         };
 
         const stageAndBuildNextState = (nextCompactOverride: string | undefined): LiveThreadState => {
-          const nextRecoveryState: ExecutorRecoveryState = recoveryRequested ? "rebuilt-unproven" : live.recoveryState;
+          const nextRecoveryState: ExecutorRecoveryState = executorRecoveryRequested ? "rebuilt-unproven" : live.recoveryState;
           writeHostWorkerEnv(record, effectiveHostAuthState, nextWorkerState, !live.callerHadEnvVars);
           return {
             manualEpoch: hasCallerEnv ? manualEpoch : live.manualEpoch,
@@ -851,6 +882,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
             binaryStamp: nextBinaryStamp,
             recoveryEpoch: nextRecoveryEpoch,
             recoveryState: nextRecoveryState,
+            sessionLost: false,
             workerState: nextWorkerState,
             compactOverride: nextCompactOverride,
             restoreRequired: false,
@@ -863,7 +895,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
         const nextCompactOverride = bridgeReconcilesEnv ? observedCompactOverride : live.compactOverride;
 
-        if (authChanged || live.restoreRequired) {
+        if (authChanged || live.restoreRequired || sessionLostRecovery) {
           if (!live.proxied) {
             return reqId !== undefined
               ? {
@@ -902,7 +934,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       return undefined;
     },
 
-    recordTurnOutcome(threadId: string, outcome: "healthy" | "executor-error"): void {
+    recordTurnOutcome(threadId: string, outcome: QuotaTurnOutcome): void {
       const live = liveThreads.get(threadId);
       if (live) applyTurnOutcome(live, outcome);
       for (const pending of pendingAuthByRequestId.values()) {
@@ -1275,7 +1307,7 @@ export class AgyAcpProxy {
               return this.rejectRequest(message, error);
             }
           }
-          if (this.requireRestore) this.restoreRequests.add(message.id);
+          this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
         case "session/prompt": {
           this.disqualifyEphemeralSession();
@@ -1377,7 +1409,7 @@ export class AgyAcpProxy {
     }
     this.refuseQueuedSteers(turn);
     if (message.error) {
-      if (turn.cancelledFallbackResponse) {
+      if (turn.cancelledFallbackResponse && !isWorkerExitedError(message.error)) {
         const fallback = turn.cancelledFallbackResponse;
         // `turn.accumulatedUsage` already includes `fallback.result.usage` from when the cancelled prompt settled.
         const result = turn.accumulatedUsage !== undefined ? { ...fallback.result, usage: turn.accumulatedUsage } : fallback.result;
@@ -1405,7 +1437,8 @@ export class AgyAcpProxy {
         }));
         return;
       }
-      this.options.toClient(JSON.stringify({ ...message, id: turn.clientPromptId }));
+      const normalizedError = normalizeWorkerExitedError(message.error);
+      this.options.toClient(JSON.stringify({ ...message, id: turn.clientPromptId, error: normalizedError }));
       return;
     }
     const mergedUsage = mergePromptUsage(turn.accumulatedUsage, message.result?.usage);
@@ -1557,13 +1590,15 @@ export class AgyAcpProxy {
           }));
         }
       }
-      if (this.restoreRequests.delete(message.id) && message.error) {
+      const wasRestore = this.restoreRequests.delete(message.id);
+      if (wasRestore && this.requireRestore && message.error) {
         this.restoreFailedMessage =
           typeof message.error.message === "string" && message.error.message.trim().length > 0
             ? message.error.message.trim()
             : JSON.stringify(message.error);
       }
-      if (this.initializeRequests.delete(message.id) && message.result) {
+      const wasInitialize = this.initializeRequests.delete(message.id);
+      if (wasInitialize && message.result) {
         const sessionCaps = message.result?.agentCapabilities?.sessionCapabilities;
         if (sessionCaps?.fork !== undefined) this.nativeFork = true;
         if (sessionCaps?.delete !== undefined) this.nativeDelete = true;
@@ -1596,6 +1631,12 @@ export class AgyAcpProxy {
             }
           }
           if (context.projectId !== undefined) return this.openInProject(message, sessionId, context, context.projectId);
+        }
+      }
+      if (message.error && !wasRestore && !wasInitialize && !context) {
+        const normalizedError = normalizeWorkerExitedError(message.error);
+        if (normalizedError !== message.error) {
+          return this.options.toClient(JSON.stringify({ ...message, error: normalizedError }));
         }
       }
     }

@@ -28,6 +28,7 @@ const appDataDir = isAbsolute(appData) ? appData : join(geminiDir, appData);
 let stepIndex = 0;
 let prompts = 0;
 let pendingSteerPromptId = null;
+let frontSessionEvicted = false;
 let spawnCount = 0;
 if (bridgeTest) {
   appendFileSync(process.env.AGY_TEST_SPAWNS, appDataDir + '\n');
@@ -121,9 +122,40 @@ createInterface({ input: process.stdin }).on('line', line => {
           ],
         },
       });
+    } else if (process.env.AGY_TEST_ZOMBIE_CONFIG_CRASH === '1') {
+      send({
+        jsonrpc: '2.0',
+        id: m.id,
+        result: {
+          sessionId,
+          configOptions: [{
+            id: 'model',
+            category: 'model',
+            name: 'Model',
+            type: 'select',
+            currentValue: 'default-model',
+            options: [
+              { value: 'default-model', name: 'Default' },
+              { value: 'zombie-model', name: 'Zombie' },
+            ],
+          }],
+        },
+      });
     } else {
       send({ jsonrpc: '2.0', id: m.id, result: { sessionId } });
     }
+  }
+  if (m.method === 'session/set_config_option') {
+    if (frontSessionEvicted) {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: `Session not found: ${sessionId}` } });
+      return;
+    }
+    if (process.env.AGY_TEST_ZOMBIE_CONFIG_CRASH === '1' && spawnCount === 1 && m.params?.value === 'zombie-model') {
+      frontSessionEvicted = true;
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id: m.id, result: {} });
   }
   if (['session/resume', 'session/load'].includes(m.method)) {
     const failSpawns = (process.env.AGY_TEST_FAIL_RESUME_SPAWNS ?? '').split(',').map(s => s.trim()).filter(Boolean);
@@ -305,6 +337,23 @@ createInterface({ input: process.stdin }).on('line', line => {
           title: 'MCP Tool ping_demo',
           content: [{ type: 'content', content: { type: 'text', text: '{"pong":"hello"}' } }],
         },
+      } });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (process.env.AGY_TEST_ZOMBIE_FRONT || process.env.AGY_TEST_ZOMBIE_CONFIG_CRASH === '1') {
+      const crashSpawns = (process.env.AGY_TEST_ZOMBIE_FRONT ?? '').split(',').map(s => s.trim()).filter(Boolean);
+      if (frontSessionEvicted) {
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: `Session not found: ${sessionId}` } });
+        return;
+      }
+      if (crashSpawns.includes(String(spawnCount))) {
+        frontSessionEvicted = true;
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' } });
+        return;
+      }
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `healthy-spawn-${spawnCount}` } },
       } });
       send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
       return;

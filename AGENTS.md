@@ -122,8 +122,11 @@ resumes, forks, changes accounts, or shuts down.
   UTF-8 byte ceiling on both reads and writes), worker env coordination in
   `createSessionInstructionsCoordinator` (`BB_ANTIGRAVITY_AUTH_STATE` for
   fail-closed auth reload, `BB_ANTIGRAVITY_WORKER_STATE` for proactive
-  idle worker recycling after `agy` binary updates and bounded one-shot
-  self-healing after `executor_init_failed` turns, and effective
+  idle worker recycling after `agy` binary updates, bounded one-shot
+  self-healing after `executor_init_failed` turns, and guarded `requireRestore: true`
+  recovery after `--process-per-session` child-worker exits or `Session not found: <id>`
+  lost-session errors (failing closed if the restore guard cannot be staged so BB
+  never falls back to an empty `session/new`), and effective
   `AGY_CLI_AUTO_COMPACT_OVERRIDE` tracking for guarded `requireRestore: true`
   worker rebuilds when the `autoCompactOverride` setting or `bb machine env`
   changes mid-thread, requiring populated caller
@@ -160,8 +163,13 @@ resumes, forks, changes accounts, or shuts down.
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile. `quota-limit.ts` classifies terminal
   quota, transient 5xx, structured 4xx/501, and executor errors (`failed to
-  construct executor:` and `agent executor error:`) and notifies the coordinator
-  of `"healthy"` vs `"executor-error"` turn outcomes through `host.ts`.
+  construct executor:` and `agent executor error:`), detects active-session
+  worker-exit (`The ... process serving this session exited unexpectedly`) and
+  `Session not found: <id>` errors (excluding foreign-app restore rejections),
+  and notifies the coordinator of `"healthy"`, `"executor-error"`, or
+  `"session-lost"` turn outcomes through `host.ts`; `acp-proxy.ts` also
+  normalizes active-session worker-exit JSON-RPC errors to `-32002` so BB's
+  ACP bridge marks the zombie `acp-front` for rebuild even when `envVars` are omitted.
 - `agy-projects.ts` owns everything that depends on how `agy` stores projects: the
   files in `<geminiDir>/config/projects` and the project field of
   `trajectory_metadata_blob`. `acp-proxy.ts` uses it only through `AgyProjects`.
