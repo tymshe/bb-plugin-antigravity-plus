@@ -719,6 +719,13 @@ test('createQuotaLimitTracker reports session-lost outcomes for agy worker-exit 
     status: 'failed',
     error: { message: 'Session not found: 79b75e1e-14a0-4341-afb1-4c6304c62753' },
   }]);
+  // Worker-exit errors with trailing detail beyond 600 chars must still classify identically to the proxy.
+  tracker.processDeltas('thr_w6', [{
+    kind: 'provider.error',
+    message: 'Provider error',
+    detail: `Internal error: The Antigravity process serving this session exited unexpectedly: ${'x'.repeat(700)}`,
+    settlesTurn: true,
+  }]);
 
   // Negative controls: foreign-app session error, generic errors, and assistant prose must NOT trigger session-lost.
   tracker.processDeltas('thr_foreign', [{
@@ -750,6 +757,7 @@ test('createQuotaLimitTracker reports session-lost outcomes for agy worker-exit 
     ['thr_w3', 'session-lost'],
     ['thr_w4', 'session-lost'],
     ['thr_w5', 'session-lost'],
+    ['thr_w6', 'session-lost'],
     ['thr_prose', 'healthy'],
     ['thr_prose2', 'healthy'],
   ]);

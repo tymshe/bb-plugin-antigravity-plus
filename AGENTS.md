@@ -124,9 +124,9 @@ resumes, forks, changes accounts, or shuts down.
   fail-closed auth reload, `BB_ANTIGRAVITY_WORKER_STATE` for proactive
   idle worker recycling after `agy` binary updates, bounded one-shot
   self-healing after `executor_init_failed` turns, and guarded `requireRestore: true`
-  recovery after `--process-per-session` child-worker exits or `Session not found: <id>`
-  lost-session errors (failing closed if the restore guard cannot be staged so BB
-  never falls back to an empty `session/new`), and effective
+  recovery on proxied threads after `--process-per-session` child-worker exits or `Session not found: <id>`
+  lost-session errors (failing closed if the restore guard cannot be staged so BB's
+  lost-session rebuild refuses empty `session/new` fallback), and effective
   `AGY_CLI_AUTO_COMPACT_OVERRIDE` tracking for guarded `requireRestore: true`
   worker rebuilds when the `autoCompactOverride` setting or `bb machine env`
   changes mid-thread, requiring populated caller
@@ -168,8 +168,10 @@ resumes, forks, changes accounts, or shuts down.
   `Session not found: <id>` errors (excluding foreign-app restore rejections),
   and notifies the coordinator of `"healthy"`, `"executor-error"`, or
   `"session-lost"` turn outcomes through `host.ts`; `acp-proxy.ts` also
-  normalizes active-session worker-exit JSON-RPC errors to `-32002` so BB's
-  ACP bridge marks the zombie `acp-front` for rebuild even when `envVars` are omitted.
+  normalizes active-session worker-exit JSON-RPC errors (matching BB's
+  `formatAgentError` fields) to `-32002` so BB's ACP bridge marks the zombie
+  `acp-front` for rebuild on `session/prompt`, `/compact`, and session-option
+  paths even when `envVars` are omitted.
 - `agy-projects.ts` owns everything that depends on how `agy` stores projects: the
   files in `<geminiDir>/config/projects` and the project field of
   `trajectory_metadata_blob`. `acp-proxy.ts` uses it only through `AgyProjects`.

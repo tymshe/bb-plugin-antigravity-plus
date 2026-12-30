@@ -29,7 +29,7 @@ import {
   withSystemPrompt,
 } from '../acp-proxy.ts';
 import { resolveAntigravityLaunchSpec } from '../cli.ts';
-import { BB_ANTIGRAVITY_WORKER_STATE_ENV } from '../auth-state.ts';
+import { BB_ANTIGRAVITY_AUTH_STATE_ENV, BB_ANTIGRAVITY_WORKER_STATE_ENV } from '../auth-state.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
 const BLOCK = '<system_instructions>\nUse bb rules.\n</system_instructions>';
@@ -5428,16 +5428,43 @@ test('AgyAcpProxy normalizes active-session worker-exit errors to -32002 without
     error: { code: -32603, message: 'The Antigravity process serving this session exited unexpectedly' },
   }));
   assert.equal(toClient.at(-1).error?.code, -32603, 'session/resume error code must not be rewritten');
+
+  // 6. Proxy matches only BB formatAgentError fields (message + string data / data.details), never data.message,
+  // and stays aligned with quota-limit when trailing details exceed 600 chars.
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 10, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'data.message only' }] },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 10,
+    error: { code: -32603, message: 'Internal error', data: { message: 'The Antigravity process serving this session exited unexpectedly' } },
+  }));
+  assert.equal(toClient.at(-1).error?.code, -32603, 'data.message is JSON-stringified by BB and must not trigger unguarded -32002');
+
+  proxy.fromClient(JSON.stringify({
+    jsonrpc: '2.0', id: 11, method: 'session/prompt',
+    params: { sessionId: 'sess-worker-exit', prompt: [{ type: 'text', text: 'long data.details' }] },
+  }));
+  proxy.fromAgent(JSON.stringify({
+    jsonrpc: '2.0', id: 11,
+    error: {
+      code: -32603,
+      message: 'Internal error',
+      data: { details: `The Antigravity process serving this session exited unexpectedly: ${'x'.repeat(700)}` },
+    },
+  }));
+  assert.equal(toClient.at(-1).error?.code, -32002, 'long data.details worker-exit error stays aligned with tracker');
 });
 
 test('coordinator arms guarded session-lost rebuilds even while rebuilt-unproven or omitting envVars and fails closed when unstageable', () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'agy-session-lost-coord-'));
   try {
+    let authStamp = 'auth-1';
     const wrappedSpec = { displayName: 'Antigravity', command: process.execPath, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, '/usr/local/bin/agy', 'acp'], env: {} };
     const directSpec = { displayName: 'Antigravity', command: '/usr/local/bin/agy', args: ['acp'], env: {} };
     const coord = createSessionInstructionsCoordinator({
       resolveAppDataDir: () => '/tmp/app',
-      readAuthStateStamp: () => 'auth-1',
+      readAuthStateStamp: () => authStamp,
       resolveBinaryPath: () => '/usr/local/bin/agy',
       readBinaryStamp: () => 'bin:1:1:1',
     });
@@ -5521,11 +5548,29 @@ test('coordinator arms guarded session-lost rebuilds even while rebuilt-unproven
         options: { instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
       },
     };
+    // Simulate a re-login occurring before the omitted-envVars recovery turn: because hostAuthState
+    // cannot be written when canApplyHostState is false, live.hostAuthState must stay at 'auth-1'
+    // so the subsequent envVars-bearing turn still detects the auth change and stages requireRestore.
+    authStamp = 'auth-2';
     assert.equal(coord.handleInboundRequest(omittedRecover, stateDir), undefined);
     assert.equal(omittedRecover.params.options.envVars, undefined, 'must not synthesize partial envVars over caller env');
     const pending2 = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_sl.json'), 'utf8'));
     assert.equal(pending2.requireRestore, true, 'omitted-envVars session-lost must still stage requireRestore');
     coord.processStdoutMessage({ id: 6, result: { turnId: 't-omit' } });
+
+    const postReloginTurn = {
+      id: 60,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_sl',
+        options: { envVars: { BB_THREAD_ID: 'thr_sl', CUSTOM: '1' }, instructions: 'Stay safe.', providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coord.handleInboundRequest(postReloginTurn, stateDir), undefined);
+    assert.equal(postReloginTurn.params.options.envVars[BB_ANTIGRAVITY_AUTH_STATE_ENV], 'auth-2');
+    const pendingPostRelogin = JSON.parse(readFileSync(join(stateDir, 'pending', 'thr_sl.json'), 'utf8'));
+    assert.equal(pendingPostRelogin.requireRestore, true, 're-login observed during omitted-envVars recovery must still stage requireRestore when envVars return');
+    coord.processStdoutMessage({ id: 60, result: { turnId: 't-relogin' } });
 
     // Direct unproxied worker degrades safely without throwing a restore-guard error.
     const directStart = {
@@ -5554,7 +5599,7 @@ test('coordinator arms guarded session-lost rebuilds even while rebuilt-unproven
   }
 });
 
-test('real host bridge auto-recovers zombie acp-front worker exits with requireRestore across consecutive crashes, failed resumes, omitted envVars, and config errors', { skip: process.platform === 'win32', timeout: 45_000 }, async t => {
+test('real host bridge auto-recovers zombie acp-front worker exits with requireRestore across consecutive crashes, failed resumes, omitted envVars, and config errors', { skip: process.platform === 'win32', timeout: 60_000 }, async t => {
   const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
 
   // Part 1: Consecutive worker crashes inside zombie acp-front (Spawn 1 and Spawn 2 crash while staying alive).
@@ -5828,6 +5873,79 @@ test('real host bridge auto-recovers zombie acp-front worker exits with requireR
           clientRequestId: 'creq_zmbd222224',
           input: [{ type: 'text', text: 'recover now' }],
           options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_config' }, instructions: 'Keep config history.' },
+        });
+        assert.ok(t3.result, JSON.stringify(t3));
+        const end3 = await waitFor(m =>
+          messages.indexOf(m) >= from3 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end3.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'completed');
+        assert.equal(readRecorded().filter(m => m.method === 'session/new').length, 1);
+      },
+    );
+  }
+
+  // Part 5: /compact hitting zombie acp-front worker exit arms guarded recovery on the next turn/start.
+  {
+    const { root, env, launches } = setupFakeAgy(t, agent);
+    const recordFile = join(root, 'record-zombie-compact.jsonl');
+    const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    await withHost(
+      { ...env, RECORD_FILE: recordFile, AGY_TEST_ZOMBIE_FRONT: '1', AGY_TEST_FAIL_RESUME_SPAWNS: '2' },
+      async ({ call, messages, waitFor }) => {
+        const base = sessionParams(root, 'thr_zombie_compact');
+        const started = await call('thread/start', {
+          ...base,
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_compact' }, instructions: 'Keep compact history.' },
+        });
+        const sessionId = started.result?.providerThreadId;
+        assert.ok(sessionId);
+
+        const from1 = messages.length;
+        const c1 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbe222222',
+          input: [{
+            type: 'text',
+            text: '/compact',
+            mentions: [{
+              start: 0,
+              end: 8,
+              resource: { kind: 'command', trigger: '/', name: 'compact', label: 'compact', argumentHint: '', source: 'command', origin: 'builtin' },
+            }],
+          }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_compact' }, instructions: 'Keep compact history.' },
+        });
+        assert.ok(c1.result, JSON.stringify(c1));
+        const end1 = await waitFor(m =>
+          messages.indexOf(m) >= from1 &&
+          m.method === 'thread/delta' &&
+          m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
+        );
+        assert.equal(end1.params.deltas.find(d => d.kind === 'turn.boundary')?.status, 'failed');
+
+        // Turn 2 rebuilds onto Spawn 2 with requireRestore (fails closed because Spawn 2 resume fails).
+        const t2 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbe222223',
+          input: [{ type: 'text', text: 'continue after failed compact' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_compact' }, instructions: 'Keep compact history.' },
+        });
+        assert.ok(t2.error, `failing resume after /compact worker exit must fail closed: ${JSON.stringify(t2)}`);
+        assert.match(t2.error.message, /Could not restore the existing Antigravity conversation/i);
+        assert.equal(launches().length, 2);
+
+        // Turn 3 recovers cleanly on Spawn 3.
+        const from3 = messages.length;
+        const t3 = await call('turn/start', {
+          ...base,
+          providerThreadId: sessionId,
+          clientRequestId: 'creq_zmbe222224',
+          input: [{ type: 'text', text: 'recover after compact crash' }],
+          options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_zombie_compact' }, instructions: 'Keep compact history.' },
         });
         assert.ok(t3.result, JSON.stringify(t3));
         const end3 = await waitFor(m =>

@@ -504,19 +504,25 @@ function formatWorkerState(binaryStamp: string | undefined, recoveryEpoch: numbe
   return parts.length > 0 ? parts.join("|") : undefined;
 }
 
-function isWorkerExitedError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
+function formatWorkerExitedCandidate(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
   const record = error as { message?: unknown; data?: unknown };
-  const candidates: string[] = [];
-  if (typeof record.message === "string") candidates.push(record.message);
+  const message = typeof record.message === "string" ? record.message.trim() : "";
+  let details: string | undefined;
   if (typeof record.data === "string") {
-    candidates.push(record.data);
-  } else if (record.data && typeof record.data === "object") {
-    const data = record.data as { details?: unknown; message?: unknown };
-    if (typeof data.details === "string") candidates.push(data.details);
-    if (typeof data.message === "string") candidates.push(data.message);
+    const trimmed = record.data.trim();
+    if (trimmed.length > 0) details = trimmed;
+  } else if (record.data && typeof record.data === "object" && !Array.isArray(record.data)) {
+    const rawDetails = (record.data as { details?: unknown }).details;
+    if (typeof rawDetails === "string" && rawDetails.trim().length > 0) details = rawDetails.trim();
   }
-  return candidates.some(text => isWorkerExitedErrorMessage(text));
+  if (!message) return details ?? null;
+  return details !== undefined ? `${message}: ${details}` : message;
+}
+
+function isWorkerExitedError(error: unknown): boolean {
+  const formatted = formatWorkerExitedCandidate(error);
+  return formatted !== null && isWorkerExitedErrorMessage(formatted);
 }
 
 function normalizeWorkerExitedError(error: Json): Json {
@@ -610,15 +616,16 @@ function syncSteerAuthEnv(envVars: unknown, live: LiveThreadState): void {
 /**
  * Tracks BB `skills/configure` roots, manual `BB_ANTIGRAVITY_AUTH_EPOCH` markers,
  * host-observed `BB_ANTIGRAVITY_AUTH_STATE` metadata stamps, and per-thread
- * `BB_ANTIGRAVITY_WORKER_STATE` stamps (resolved `agy` binary metadata plus a bounded
- * one-shot executor-error recovery epoch). Stages fresh instructions on `thread/resume`,
- * `thread/fork`, and guarded `turn/start` worker rebuilds (with `requireRestore: true`
- * whenever an auth reload, binary upgrade, or executor-error recovery recycles the worker).
- * Auth reloads fail closed if the restore guard cannot be staged or the worker was launched
- * without the proxy; binary-upgrade and executor-error recycles degrade safely by keeping
- * the active worker when unproxied or unstageable. Advances live state only after the bridge
- * accepts the request, and pins `turn/steer` to the active worker's env markers so steering
- * never reloads a worker mid-turn.
+ * `BB_ANTIGRAVITY_WORKER_STATE` stamps (resolved `agy` binary metadata plus a per-thread
+ * recovery epoch for bounded one-shot executor-error recovery and lost-session recovery).
+ * Stages fresh instructions on `thread/resume`, `thread/fork`, and guarded `turn/start`
+ * worker rebuilds (with `requireRestore: true` whenever an auth reload, binary upgrade,
+ * compaction-override change, executor-error recovery, or lost-session recovery recycles
+ * the worker). Auth reloads and proxied lost-session recoveries fail closed if the restore
+ * guard cannot be staged; binary-upgrade, executor-error, and unproxied recycles degrade
+ * safely without unguarded rebuilds. Advances live state only after the bridge accepts the
+ * request, and pins `turn/steer` to the active worker's env markers so steering never
+ * reloads a worker mid-turn.
  */
 export function createSessionInstructionsCoordinator(options?: SessionInstructionsCoordinatorOptions) {
   const resolveAppDataDir = options?.resolveAppDataDir ?? defaultResolveAppDataDir;
@@ -877,7 +884,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           writeHostWorkerEnv(record, effectiveHostAuthState, nextWorkerState, !live.callerHadEnvVars);
           return {
             manualEpoch: hasCallerEnv ? manualEpoch : live.manualEpoch,
-            hostAuthState: effectiveHostAuthState,
+            hostAuthState: canApplyHostState ? effectiveHostAuthState : live.hostAuthState,
             binaryPath,
             binaryStamp: nextBinaryStamp,
             recoveryEpoch: nextRecoveryEpoch,

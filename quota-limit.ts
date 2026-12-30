@@ -285,7 +285,7 @@ function toTerminalNotice(classified: ClassifiedGrpcNotice): TerminalNotice {
 
 function firstTrimmedErrorLine(text: string): string | null {
   const trimmed = text.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_NOTICE_LENGTH) return null;
+  if (trimmed.length === 0) return null;
   const lineEnd = trimmed.indexOf("\n");
   return lineEnd === -1 ? trimmed : trimmed.slice(0, lineEnd);
 }
@@ -296,7 +296,7 @@ function firstTrimmedErrorLine(text: string): string | null {
  */
 export function isWorkerExitedErrorMessage(text: string): boolean {
   const firstLine = firstTrimmedErrorLine(text);
-  return firstLine !== null && WORKER_EXITED_ERROR_PATTERN.test(firstLine);
+  return firstLine !== null && WORKER_EXITED_ERROR_PATTERN.test(firstLine.slice(0, MAX_NOTICE_LENGTH));
 }
 
 /**
@@ -305,9 +305,9 @@ export function isWorkerExitedErrorMessage(text: string): boolean {
  * Excludes foreign-app restore rejections (`Session not found: <id> belongs to another app...`).
  */
 export function isLostSessionErrorMessage(text: string): boolean {
+  if (isWorkerExitedErrorMessage(text)) return true;
   const firstLine = firstTrimmedErrorLine(text);
-  if (firstLine === null) return false;
-  return WORKER_EXITED_ERROR_PATTERN.test(firstLine) || LOST_SESSION_NOT_FOUND_PATTERN.test(firstLine);
+  return firstLine !== null && firstLine.length <= MAX_NOTICE_LENGTH && LOST_SESSION_NOT_FOUND_PATTERN.test(firstLine);
 }
 
 /** agy's quota notice in an assistant message, or null when the message is anything else. */
