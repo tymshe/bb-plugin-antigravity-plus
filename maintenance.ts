@@ -5,7 +5,12 @@ import {
   experimental_downloadedInstallerCommand,
   experimental_installationVerification,
 } from "@get-bb/plugin-sdk/provider-bridge";
-import { isAgyVersionTooOld, MIN_AGY_ACP_VERSION, parseAgyVersion } from "./acp-proxy.ts";
+import {
+  isAgyVersionOlderThan,
+  MIN_AGY_ACP_VERSION,
+  MIN_AGY_CHECKPOINT_FORK_VERSION,
+  parseAgyVersion,
+} from "./acp-proxy.ts";
 import { resolveAntigravityCommand } from "./cli.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 
@@ -15,9 +20,12 @@ type SemverTuple = readonly [number, number, number];
 const UPDATE_CHECK_TIMEOUT_MS = 4_000;
 
 export const MINIMUM_SUPPORTED_AGY_VERSION = MIN_AGY_ACP_VERSION.join(".");
+export const MINIMUM_CHECKPOINT_FORK_AGY_VERSION = MIN_AGY_CHECKPOINT_FORK_VERSION.join(".");
 export const AGY_UNIX_INSTALLER_URL = "https://antigravity.google/cli/install.sh";
 export const AGY_WINDOWS_INSTALLER_URL = "https://antigravity.google/cli/install.ps1";
 export const AGY_LOGIN_COMMAND = "agy acp --login";
+
+export type AntigravityInstallationRequirement = "thread_rewind";
 
 export interface MaintenanceProbeOptions {
   command?: string;
@@ -26,6 +34,7 @@ export interface MaintenanceProbeOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   isMusl?: boolean;
+  requirement?: AntigravityInstallationRequirement;
   checkUpdates?: boolean;
   fetch?: typeof globalThis.fetch;
   resolveCommand?: (command: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => string | null;
@@ -162,6 +171,10 @@ export async function readAntigravityInstallationStatus(
   const resolveCommand = options.resolveCommand ?? resolveAntigravityCommand;
   const run = options.execFile ?? experimental_execHostFile;
   const shouldCheckUpdates = options.checkUpdates === true;
+  const minimumVersionTuple = options.requirement === "thread_rewind"
+    ? MIN_AGY_CHECKPOINT_FORK_VERSION
+    : MIN_AGY_ACP_VERSION;
+  const minimumSupportedVersion = minimumVersionTuple.join(".");
 
   const executablePath = requested === "agy"
     ? resolveCommand(requested, { cwd: options.cwd, env })
@@ -177,7 +190,7 @@ export async function readAntigravityInstallationStatus(
       installSource: "notInstalled",
       currentVersion: null,
       latestVersion: latestParsed ? latestParsed.join(".") : null,
-      minimumSupportedVersion: MINIMUM_SUPPORTED_AGY_VERSION,
+      minimumSupportedVersion,
       npmPackageName: null,
       npmGlobalPackageVersion: null,
       installAction: { kind: "install", label: "Install", command: install.displayCommand },
@@ -206,7 +219,9 @@ export async function readAntigravityInstallationStatus(
   ]);
 
   const currentVersion = currentParsed ? currentParsed.join(".") : null;
-  const versionUnsupported = currentParsed ? isAgyVersionTooOld(currentParsed) : false;
+  const versionUnsupported = currentParsed
+    ? isAgyVersionOlderThan(currentParsed, minimumVersionTuple)
+    : options.requirement === "thread_rewind";
   const latestVersion = latestParsed ? latestParsed.join(".") : null;
   const updateAvailable = currentParsed !== null && latestParsed !== null && isVersionNewer(latestParsed, currentParsed);
 
@@ -217,7 +232,7 @@ export async function readAntigravityInstallationStatus(
     installSource: "external",
     currentVersion,
     latestVersion,
-    minimumSupportedVersion: MINIMUM_SUPPORTED_AGY_VERSION,
+    minimumSupportedVersion,
     npmPackageName: null,
     npmGlobalPackageVersion: null,
     installAction: { kind: "update", label: "Update", command: "agy update" },

@@ -84,7 +84,7 @@ _Comparison up to date as of BB `0.52.0` and Antigravity CLI `1.6.4`._
 | **Auto mode, `/plan`, and `ask_question`** | ❌ Accept edits and Full only | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
 | **Live checklists and plan cards** | ❌ Raw JSON `update_steps` tool cards | ✅ Native collapsible checklist above the composer and readable plan-mode cards |
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** branching tree (models, reasoning, live activity, wave timing, **Tasks** / **Feed**, screenshots), composer pill, and noise-filtered coordinator timeline |
-| **Thread forking** | ⚠️ Native `session/fork` on `agy 1.5.23+` only | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback on earlier CLIs) |
+| **Thread forking and rewind** | ⚠️ Tip-only native `session/fork` on `agy 1.5.23+` | ✅ Fork from any recorded turn or rewind (`agy 1.5.28+` checkpoint fork), plus tip fork on earlier CLIs (native on `1.5.23+`, SQLite fallback before `1.5.23`) |
 | **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
 | **BB `bb-bridge` tools** | ⚠️ Deferred tool search and eager approval; still prompts on `agy 1.5.26+` lazy `call_mcp_tool` | ✅ Deferred tool search (`bb_search_tools` / `bb_call_tool`) plus auto-approval for eager and `agy 1.5.26+` lazy `call_mcp_tool` in every mode |
 | **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
@@ -114,7 +114,7 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 
 ### Fork and compact long threads without losing context
 
-- **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`), passing through native `session/fork` automatically on `agy 1.5.23+` and falling back to consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy on earlier CLI releases.
+- **Checkpoint and tip forking.** Branch or rewind an Antigravity thread from any earlier recorded turn (`fork: "checkpoint"`, requiring `agy 1.5.28+` and the ACP proxy), or fork at the latest message on any supported CLI (passing through native `session/fork` on `agy 1.5.23+` and falling back to consistent SQLite snapshots via `VACUUM INTO`, UUID rewriting, and `brain/` copy on earlier releases).
 - **Manual and automatic compaction plus token and cache accounting.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, surfaces automatic compactions as **Compacted context** cards in the thread timeline, and keeps BB native `usage` deltas accurate by deferring cleanly to BB `0.52+` and `agy 1.5.31+` native `result.usage` (preserving `reasoningOutputTokens` and `cacheWriteInputTokens`) while falling back to `PLANNER_RESPONSE` steps in `transcript.jsonl` on older BB or CLI releases.
 - **Native live checklists and plan cards.** Maps `update_steps` directly into BB's native `planSteps` checklist (suppressing raw JSON checklist noise in the timeline) and formats `enter_plan_mode` and `exit_plan_mode` cards cleanly.
 
@@ -196,7 +196,7 @@ Below those six settings, a read-only notice appears whenever `AGY_CLI_AUTO_COMP
 
 See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 
-- **Mid-thread rewind and message editing** are disabled because `agy acp` does not expose `session/rewind`.
+- **Mid-thread checkpoint forking and rewind** require `agy 1.5.28+` with the ACP proxy enabled; older CLIs, threads with `BB_AGY_ACP_PROXY=0`, and historical turns recorded before checkpoint tracking stay tip-fork only.
 - **Interactive `ask_question` cards** require `agy 1.5.18+`. BB shows choices and a free-text field in the thread and returns your answer to Antigravity.
 - **Swarm worker permissions in Accept edits mode.** Workers run inside the thread's active workspace. If a worker tries to read or write files outside the workspace in Accept edits mode, its approval prompt cannot route through the coordinator's ACP channel and will time out after 60 seconds. Keep worker targets inside the workspace or run the thread in Full access mode.
 - **Service tiers and native thread archive or rename sync** are unavailable.
@@ -221,7 +221,7 @@ BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy ->
                                          \-> Host RPCs (readSwarmBoard, readSwarmScreenshot, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
-On BB `0.51+`, `dialect.ts` sends initial `session/new` system prompts directly over `_meta.antigravity.systemPrompt.append`, and on `agy 1.5.23+` tip forking passes through native `session/fork`. The ACP proxy runs inside the plugin's host module to capture and refresh instructions across resumes and forks, sync persisted workspace directories in `trajectory_metadata_blob` when a thread moves directories, provide prompt-lift and SQLite fork fallbacks on older hosts or CLIs, detect `/compact` failures, retry busy prompts, and send one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting.
+On BB `0.51+`, `dialect.ts` sends initial `session/new` system prompts directly over `_meta.antigravity.systemPrompt.append`, and on `agy 1.5.23+` tip forking passes through native `session/fork` (with per-turn checkpoint forking on `agy 1.5.28+` via `_meta.jetbrains.air.fork`). The ACP proxy runs inside the plugin's host module to capture and refresh instructions across resumes and forks, deliver staged checkpoint fork points, sync persisted workspace directories in `trajectory_metadata_blob` when a thread moves directories, provide prompt-lift and SQLite fork fallbacks on older hosts or CLIs, detect `/compact` failures, retry busy prompts, and send one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting.
 
 ### Local development checks
 

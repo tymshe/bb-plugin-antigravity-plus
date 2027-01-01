@@ -13,9 +13,12 @@
  * per-thread pending file so resumed and forked sessions, including pre-proxy threads with no
  * stored snapshot, receive current BB instructions without mutating the source session's cache.
  *
- * Second behaviour: session/fork. agy does not advertise it, so the proxy adds it to the
- * initialize result and implements it by copying the conversation (agy-fork.ts) and opening
- * the copy with session/resume. Only tip forks; bb's bridge supports nothing else for ACP.
+ * Second behaviour: session/fork. On older agy releases that do not advertise session/fork,
+ * the proxy adds it to the initialize result and implements tip forking by copying the
+ * conversation (agy-fork.ts) and opening the copy with session/resume. On agy 1.5.28+, the
+ * proxy also supports per-turn checkpoint forks by consuming a host-staged fork point and
+ * forwarding `_meta.jetbrains.air.fork: { messageId }` on native `session/fork` (failing
+ * closed with `-32003` on older CLIs or corrupt staged files rather than silently tip-forking).
  *
  * Third behaviour: compaction outcomes. bb compacts by prompting "/compact" and counts any
  * end_turn as success. A real agy compaction (1.5.14) ends with only a usage update. When the
@@ -98,6 +101,8 @@ export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
 export const AGY_ACP_PROXY_THREAD_ID_ENV = "BB_AGY_ACP_PROXY_THREAD_ID";
 /** Troubleshooting switch: `0` connects bb to `agy acp` without the proxy's changes. */
 export const AGY_ACP_PROXY_SWITCH_ENV = "BB_AGY_ACP_PROXY";
+/** Matches BB's `BRIDGE_JSON_RPC_ERRORS.FORK_CHECKPOINT_UNSUPPORTED`. */
+export const FORK_CHECKPOINT_UNSUPPORTED_CODE = -32003;
 
 const INSTRUCTIONS_OPEN = "<system_instructions>";
 const INSTRUCTIONS_CLOSE = "</system_instructions>";
@@ -278,6 +283,76 @@ const pendingLaunchSchema = z.object({
 type PendingLaunchRecord = Omit<z.infer<typeof pendingLaunchSchema>, "version">;
 
 const MAX_INSTRUCTION_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_FORK_POINT_FILE_BYTES = 16 * 1024;
+const PENDING_FORK_PREFIX = "fork-";
+
+const pendingForkPointSchema = z.object({
+  version: z.literal(1),
+  messageId: z.string().min(1),
+});
+
+export type PendingForkPointResult =
+  | { readonly kind: "none" }
+  | { readonly kind: "point"; readonly messageId: string }
+  | { readonly kind: "corrupt" };
+
+function pendingForkPointFile(stateDir: string | undefined, sourceSessionId: unknown): string | undefined {
+  return stateDir && isSafeProxyStateId(sourceSessionId)
+    ? join(stateDir, PENDING_DIR_NAME, `${PENDING_FORK_PREFIX}${sourceSessionId}.json`)
+    : undefined;
+}
+
+/** Stages a per-turn fork point (`messageId`) for a `session/fork` call targeting `sourceSessionId`. */
+export function writePendingForkPoint(
+  stateDir: string | undefined,
+  sourceSessionId: string,
+  messageId: string,
+): boolean {
+  const file = pendingForkPointFile(stateDir, sourceSessionId);
+  const trimmed = messageId.trim();
+  if (!file || !stateDir || trimmed.length === 0) return false;
+  const serialized = `${JSON.stringify({ version: 1, messageId: trimmed })}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > MAX_FORK_POINT_FILE_BYTES) return false;
+  try {
+    atomicWriteFile(file, serialized);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearPendingForkPoint(stateDir: string | undefined, sourceSessionId: unknown): void {
+  const file = pendingForkPointFile(stateDir, sourceSessionId);
+  if (!file) return;
+  try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
+}
+
+/** Reads and unlinks a staged checkpoint fork point for `sourceSessionId`, failing closed on corruption. */
+export function consumePendingForkPoint(
+  stateDir: string | undefined,
+  sourceSessionId: unknown,
+  log: (message: string) => void = () => {},
+): PendingForkPointResult {
+  const file = pendingForkPointFile(stateDir, sourceSessionId);
+  if (!file) return { kind: "none" };
+  const read = readBoundedRegularFile(file, MAX_FORK_POINT_FILE_BYTES);
+  if (!read.ok) {
+    if (read.reason === "missing") return { kind: "none" };
+    log("could not read pending fork point; refusing tip-fork fallback");
+    try { unlinkSync(file); } catch { /* Best effort. */ }
+    return { kind: "corrupt" };
+  }
+  try {
+    const parsed = pendingForkPointSchema.parse(JSON.parse(read.content));
+    const trimmed = parsed.messageId.trim();
+    return trimmed.length > 0 ? { kind: "point", messageId: trimmed } : { kind: "corrupt" };
+  } catch {
+    log("could not parse pending fork point; refusing tip-fork fallback");
+    return { kind: "corrupt" };
+  } finally {
+    try { unlinkSync(file); } catch { /* Best effort. */ }
+  }
+}
 
 function serializeBoundedInstructionRecord(record: unknown): string | null {
   const serialized = `${JSON.stringify(record)}\n`;
@@ -539,6 +614,11 @@ function applyTurnOutcome(state: LiveThreadState, outcome: QuotaTurnOutcome): vo
   } else if (state.recoveryState === "idle") {
     state.recoveryState = "pending-rebuild";
   }
+}
+
+export function isAgyAcpProxyActiveForRequest(record: unknown): boolean {
+  if (!record || typeof record !== "object" || Array.isArray(record)) return false;
+  return isProxyActiveForRequest(record as Record<string, any>);
 }
 
 function isProxyActiveForRequest(record: Record<string, any>): boolean {
@@ -941,6 +1021,15 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       return undefined;
     },
 
+    isThreadProxied(threadId: string): boolean | undefined {
+      const live = liveThreads.get(threadId);
+      if (live) return live.proxied;
+      for (const pending of pendingAuthByRequestId.values()) {
+        if (pending.threadId === threadId) return pending.state.proxied;
+      }
+      return undefined;
+    },
+
     recordTurnOutcome(threadId: string, outcome: QuotaTurnOutcome): void {
       const live = liveThreads.get(threadId);
       if (live) applyTurnOutcome(live, outcome);
@@ -993,6 +1082,8 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 }
 /** `agy acp` first shipped in 1.5.0. */
 export const MIN_AGY_ACP_VERSION = [1, 5, 0] as const;
+/** `agy acp` per-turn `session/fork` (`_meta.jetbrains.air.fork`) first shipped in 1.5.28. */
+export const MIN_AGY_CHECKPOINT_FORK_VERSION = [1, 5, 28] as const;
 const STDERR_HOLD_MS = 5_000;
 
 type Json = Record<string, any>;
@@ -1098,6 +1189,24 @@ export function extractSystemInstructions(text: unknown): string | undefined {
   return instructions.trim() ? instructions : undefined;
 }
 
+/** Adds `agy`'s per-turn fork point (`_meta.jetbrains.air.fork.messageId`), preserving other `_meta` keys. */
+export function withForkPoint(meta: unknown, messageId: string): Json {
+  const base: Json = isPlainObject(meta) ? meta : {};
+  const jetbrains: Json = isPlainObject(base.jetbrains) ? base.jetbrains : {};
+  const air: Json = isPlainObject(jetbrains.air) ? jetbrains.air : {};
+  const fork: Json = isPlainObject(air.fork) ? air.fork : {};
+  return {
+    ...base,
+    jetbrains: {
+      ...jetbrains,
+      air: {
+        ...air,
+        fork: { ...fork, messageId },
+      },
+    },
+  };
+}
+
 /** Adds an agy system-prompt append to `_meta`, leaving one the client already set. */
 export function withSystemPrompt(meta: unknown, instructions: string): Json {
   const base: Json = meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as Json) : {};
@@ -1159,6 +1268,8 @@ export interface AgyAcpProxyOptions {
   appDataDir?: string;
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
+  /** Consumes an optional host-staged per-turn fork point (`messageId`) for `session/fork`. */
+  consumeForkPoint?(sourceSessionId: string): PendingForkPointResult;
   /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
   syncWorkspace?(sessionId: string, cwd: string): void;
   project?: AgyProjects;
@@ -1176,6 +1287,7 @@ export class AgyAcpProxy {
   private readonly restoreRequests = new Set<unknown>();
   private readonly cancelledSessions = new Set<string>();
   private nativeFork = false;
+  private supportsCheckpointFork = false;
   private nativeDelete = false;
   private nativeSteering = false;
   private ephemeralSessionId: string | undefined;
@@ -1267,6 +1379,31 @@ export class AgyAcpProxy {
           break;
         case "session/fork": {
           this.disqualifyEphemeralSession();
+          const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const pendingFork = sourceId ? this.options.consumeForkPoint?.(sourceId) : undefined;
+          if (pendingFork?.kind === "corrupt") {
+            this.options.toClient(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: {
+                code: FORK_CHECKPOINT_UNSUPPORTED_CODE,
+                message: "Could not read staged Antigravity checkpoint fork point; refusing to fall back to a tip fork.",
+              },
+            }));
+            return;
+          }
+          const forkMessageId = pendingFork?.kind === "point" ? pendingFork.messageId : undefined;
+          if (forkMessageId !== undefined && (!this.nativeFork || !this.supportsCheckpointFork)) {
+            this.options.toClient(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: {
+                code: FORK_CHECKPOINT_UNSUPPORTED_CODE,
+                message: `Checkpoint forking requires Antigravity CLI ${MIN_AGY_CHECKPOINT_FORK_VERSION.join(".")} or later. Run \`agy update\` on this machine, then retry.`,
+              },
+            }));
+            return;
+          }
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
           let projectId: string | undefined;
           try {
@@ -1274,7 +1411,6 @@ export class AgyAcpProxy {
           } catch (error) {
             return this.rejectRequest(message, error);
           }
-          const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
           const explicit = readSystemPromptAppend(params._meta);
           const fresh = this.takeLaunchInstructions();
           const instructions = explicit ?? fresh ?? (sourceId ? this.options.store.get(sourceId) : undefined);
@@ -1284,9 +1420,19 @@ export class AgyAcpProxy {
             instructions,
             isFork: true,
           });
+          let nextMeta = params._meta;
+          let metaChanged = false;
           if (explicit === undefined && instructions !== undefined) {
+            nextMeta = withSystemPrompt(nextMeta, instructions);
+            metaChanged = true;
+          }
+          if (forkMessageId !== undefined) {
+            nextMeta = withForkPoint(nextMeta, forkMessageId);
+            metaChanged = true;
+          }
+          if (metaChanged) {
             return this.options.toAgent(
-              JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } }),
+              JSON.stringify({ ...message, params: { ...params, _meta: nextMeta } }),
             );
           }
           break;
@@ -1611,6 +1757,8 @@ export class AgyAcpProxy {
         if (sessionCaps?.delete !== undefined) this.nativeDelete = true;
         if (message.result?._meta?.steering?.supported === true) this.nativeSteering = true;
         const agentVersion = parseAgyVersion(String(message.result?.agentInfo?.version ?? ""));
+        this.supportsCheckpointFork =
+          agentVersion !== undefined && !isAgyVersionOlderThan(agentVersion, MIN_AGY_CHECKPOINT_FORK_VERSION);
         const canSteer =
           this.options.steer !== false &&
           !this.options.deleteEphemeralSession &&
@@ -2211,11 +2359,19 @@ export function parseAgyVersion(text: string): [number, number, number] | undefi
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
 }
 
-export function isAgyVersionTooOld(version: readonly number[]): boolean {
-  for (let i = 0; i < MIN_AGY_ACP_VERSION.length; i++) {
-    if (version[i] !== MIN_AGY_ACP_VERSION[i]) return version[i] < MIN_AGY_ACP_VERSION[i];
+export function isAgyVersionOlderThan(
+  version: readonly number[],
+  minimum: readonly number[],
+): boolean {
+  for (let i = 0; i < minimum.length; i++) {
+    const current = version[i] ?? 0;
+    if (current !== minimum[i]) return current < minimum[i];
   }
   return false;
+}
+
+export function isAgyVersionTooOld(version: readonly number[]): boolean {
+  return isAgyVersionOlderThan(version, MIN_AGY_ACP_VERSION);
 }
 
 /** When agy fails before answering, explains an outdated CLI; undefined when the version is fine or unknown. */
@@ -2399,6 +2555,9 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     appDataDir,
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
+    ...(!ephemeralDiscovery && stateDir !== undefined ? {
+      consumeForkPoint: (sourceId: string) => consumePendingForkPoint(stateDir, sourceId, log),
+    } : {}),
     ...(Database && ephemeralDiscovery ? {
       deleteEphemeralSession: (sessionId: string) => cleanupEphemeralDiscoverySession(appDataDir, sessionId, Database, log),
     } : {}),

@@ -63,8 +63,8 @@ resumes, forks, changes accounts, or shuts down.
   `model/list` replies into JSON-RPC `-32000` errors so transient discovery
   failures preserve BB's cached model catalog),
   `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
-  `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`, and
-  `autoCompactionTracker`. Running `profileBindings` before settling pending
+  `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`,
+  `autoCompactionTracker`, and per-turn checkpoint attachment (`applyTurnCheckpoints`, recording step-keyed `messageId` from `agent_message_chunk`/`agent_thought_chunk` onto `turn.boundary` and interrupted `thread/stop` replies). `host.ts` also rewrites `initialize` `capabilities.fork` to `"checkpoint"` (unless `BB_AGY_ACP_PROXY=0` is set in the bridge env), serializes concurrent `thread/fork` calls per `sourceProviderThreadId`, clears stale fork files before tip forks, stages `sourceProviderCheckpointId` into `pending/fork-<sourceSessionId>.json` (failing closed with `-32003` if unproxied, live source is unproxied, or staging fails), strips `sourceProviderCheckpointId` before forwarding to the SDK bridge, and forwards `requirement: "thread_rewind"` to `maintenance.ts` (`agy 1.5.28+`). Running `profileBindings` before settling pending
   policy and `sessionInstructions` ensures a reply rewritten into `STATE_ERROR`
   or `MISMATCH` discards pending policy and does not commit `liveThreads` or
   drop `releasedThreads` before BB retries. Request-form `thread/stop` and
@@ -116,7 +116,7 @@ resumes, forks, changes accounts, or shuts down.
   to native BB SDK `emitPromptTokenUsage` (`agy 1.5.31+` `result.usage`) when
   observed and falling back to completed `PLANNER_RESPONSE` token counts on
   older BB or CLI releases without double-reading the file.
-- `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
+- `acp-proxy.ts` owns restore, tip and checkpoint fork (`writePendingForkPoint`/`consumePendingForkPoint`/`clearPendingForkPoint`, forwarding `_meta.jetbrains.air.fork: { messageId }` on `agy 1.5.28+` native `session/fork` without leaking it into `openInProject`'s `session/resume`, and failing closed with `-32003` on older CLIs, SQLite fallback, or corrupt staged files), instruction persistence and refresh
   (capturing `session/new` `_meta` instructions, falling back to
   `<system_instructions>` lifting, and enforcing the shared 4 MiB serialized
   UTF-8 byte ceiling on both reads and writes), worker env coordination in

@@ -13,9 +13,19 @@ import { readSwarmBoard, readSwarmScreenshot } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 import { createQuotaLimitTracker, isLostSessionErrorMessage } from "./quota-limit.ts";
-import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
+import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus, type AntigravityInstallationRequirement } from "./maintenance.ts";
 import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
-import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
+import {
+  AGY_ACP_PROXY_FLAG,
+  AGY_ACP_PROXY_SWITCH_ENV,
+  clearPendingForkPoint,
+  createSessionInstructionsCoordinator,
+  FORK_CHECKPOINT_UNSUPPORTED_CODE,
+  isAgyAcpProxyActiveForRequest,
+  isSafeProxyStateId,
+  runAgyAcpProxy,
+  writePendingForkPoint,
+} from "./acp-proxy.ts";
 import { resolveAgyAppDataDir, resolveAgyProfile } from "./agy-fork.ts";
 import { resolveAgyPluginSkillRoots } from "./agy-plugins.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
@@ -29,6 +39,28 @@ const LOCAL_IMAGE_INPUT_METHODS = new Set(["thread/start", "turn/start", "turn/s
 const ACP_DEFAULT_MODEL_ID = "acp-default";
 const MODEL_LIST_FALLBACK_ERROR =
   "Antigravity model discovery returned no concrete models; keeping the cached model catalog.";
+const INVALID_PARAMS_ERROR_CODE = -32602;
+const CHECKPOINT_UPDATE_KINDS = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+const CHECKPOINT_FORK_PROXY_UNAVAILABLE =
+  "Checkpoint forking requires the Antigravity ACP proxy and a writable plugin state directory. Unset BB_AGY_ACP_PROXY=0 and retry.";
+const CHECKPOINT_FORK_LIVE_UNPROXIED_SOURCE =
+  "Cannot fork at a checkpoint while the source session is running without the ACP proxy wrapper. Stop the source thread (`bb thread stop`) with the ACP proxy enabled, then retry.";
+
+/** Extracts `agy`'s step-keyed `messageId` from a raw ACP chunk embedded on a bridge delta. */
+export function extractTurnCheckpointMessageId(delta: unknown): string | undefined {
+  if (!delta || typeof delta !== "object" || Array.isArray(delta)) return undefined;
+  const record = delta as Record<string, any>;
+  const rawUpdate =
+    record.noTurnFallback?.raw?.params?.update ??
+    (record.kind === "unhandled" ? record.raw?.params?.update : undefined);
+  if (!rawUpdate || typeof rawUpdate !== "object" || Array.isArray(rawUpdate)) return undefined;
+  if (typeof rawUpdate.sessionUpdate !== "string" || !CHECKPOINT_UPDATE_KINDS.has(rawUpdate.sessionUpdate)) {
+    return undefined;
+  }
+  if (typeof rawUpdate.messageId !== "string") return undefined;
+  const trimmed = rawUpdate.messageId.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
 
 function hasConcreteModel(entries: unknown): boolean {
   if (!Array.isArray(entries)) return false;
@@ -199,6 +231,7 @@ function parseMaintenanceRequest(parsed: unknown): {
   id: string | number;
   method: "provider/usage" | "provider/health" | "provider/installation/status" | "provider/installation/run";
   action?: "install" | "update";
+  requirement?: AntigravityInstallationRequirement;
   checkUpdates?: boolean;
   command: string;
   cwd?: string;
@@ -224,6 +257,8 @@ function parseMaintenanceRequest(parsed: unknown): {
       : undefined;
   const spec = experimental_acpLaunchSpecSchema.safeParse(providerOptions?.acpLaunchSpec);
   const action = params?.action === "install" || params?.action === "update" ? params.action : undefined;
+  const requirement: AntigravityInstallationRequirement | undefined =
+    params?.requirement === "thread_rewind" ? "thread_rewind" : undefined;
   const checkUpdates = typeof params?.checkUpdates === "boolean" ? params.checkUpdates : undefined;
   const envVars =
     params?.envVars && typeof params.envVars === "object" && !Array.isArray(params.envVars)
@@ -233,6 +268,7 @@ function parseMaintenanceRequest(parsed: unknown): {
     id,
     method,
     action,
+    requirement,
     checkUpdates,
     command: spec.success ? spec.data.command : "agy",
     cwd: spec.success ? spec.data.cwd : (typeof params?.cwd === "string" ? params.cwd : undefined),
@@ -531,6 +567,78 @@ const pendingPolicyRequestsByThread = new Map<string, PendingPolicyRequest[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
 const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
 const pendingModelListRequestIds = new BoundedSet<string | number>(MAX_PENDING_POLICY_COMMITS);
+const pendingInitializeRequestIds = new BoundedSet<string | number>(MAX_PENDING_POLICY_COMMITS);
+const turnCheckpointByThread = new Map<string, string>();
+const liveProviderThreadByThreadId = new Map<string, string>();
+
+interface ActiveForkSlot {
+  readonly requestId: string | number;
+  readonly sourceProviderThreadId: string;
+  readonly stateDir: string | undefined;
+}
+const activeForkBySource = new Map<string, ActiveForkSlot>();
+const activeForkSourceByRequestId = new Map<string | number, string>();
+const queuedForkLinesBySource = new Map<string, string[]>();
+
+function isLiveSourceSessionUnproxied(sourceProviderThreadId: string): boolean {
+  const coordinator = sessionInstructions;
+  if (!coordinator) return false;
+  for (const [ownerThreadId, providerThreadId] of liveProviderThreadByThreadId) {
+    if (providerThreadId === sourceProviderThreadId && coordinator.isThreadProxied(ownerThreadId) === false) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function releaseForkSlotByRequestId(requestId: string | number): void {
+  const sourceProviderThreadId = activeForkSourceByRequestId.get(requestId);
+  if (sourceProviderThreadId === undefined) return;
+  activeForkSourceByRequestId.delete(requestId);
+  const active = activeForkBySource.get(sourceProviderThreadId);
+  if (active?.requestId === requestId) {
+    activeForkBySource.delete(sourceProviderThreadId);
+    clearPendingForkPoint(active.stateDir, sourceProviderThreadId);
+  }
+  const queued = queuedForkLinesBySource.get(sourceProviderThreadId);
+  if (!queued || queued.length === 0) return;
+  const nextLine = queued.shift()!;
+  if (queued.length === 0) queuedForkLinesBySource.delete(sourceProviderThreadId);
+  queueMicrotask(() => experimental_providerBridge.handleLine(nextLine));
+}
+
+function applyTurnCheckpoints(threadId: string, deltas: readonly Record<string, any>[]): boolean {
+  let modified = false;
+  const hasCompaction = deltas.some(
+    delta => delta?.kind === "context.compacted" || delta?.item?.type === "compaction",
+  );
+  for (const delta of deltas) {
+    if (!delta || typeof delta !== "object") continue;
+    const kind = delta.kind;
+    if (kind === "turn.open" || kind === "session.reset" || kind === "session.ended") {
+      turnCheckpointByThread.delete(threadId);
+      continue;
+    }
+    if (kind === "thread.identity" && typeof delta.providerThreadId === "string" && delta.providerThreadId.length > 0) {
+      liveProviderThreadByThreadId.set(threadId, delta.providerThreadId);
+      continue;
+    }
+    const messageId = extractTurnCheckpointMessageId(delta);
+    if (messageId !== undefined) {
+      turnCheckpointByThread.set(threadId, messageId);
+      continue;
+    }
+    if (kind === "turn.boundary") {
+      const checkpointId = turnCheckpointByThread.get(threadId);
+      turnCheckpointByThread.delete(threadId);
+      if (!hasCompaction && checkpointId !== undefined && delta.providerCheckpointId === undefined) {
+        delta.providerCheckpointId = checkpointId;
+        modified = true;
+      }
+    }
+  }
+  return modified;
+}
 
 function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardown): string[] {
   getProfileBindings().handleRequest(request);
@@ -625,6 +733,16 @@ function processBridgeOutputLine(line: string): string[] {
     openingIdentityThreads.add(message.params.threadId);
     // A new worker just opened; drop stale native Auto capability before its snapshot arrives.
     nativeAutoOffered.delete(message.params.threadId);
+    if (typeof message.params.providerThreadId === "string" && message.params.providerThreadId.length > 0) {
+      liveProviderThreadByThreadId.set(message.params.threadId, message.params.providerThreadId);
+    }
+  } else if (
+    message?.method === "session/replaced" &&
+    typeof message.params?.threadId === "string" &&
+    typeof message.params?.providerThreadId === "string" &&
+    message.params.providerThreadId.length > 0
+  ) {
+    liveProviderThreadByThreadId.set(message.params.threadId, message.params.providerThreadId);
   }
   if (interceptApprovalMessage(message)) return [];
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
@@ -633,6 +751,8 @@ function processBridgeOutputLine(line: string): string[] {
   let teardownDeltaLines: string[] = [];
   let modelListChanged = false;
   let failedTurnStartThreadId: string | undefined;
+  let initializeChanged = false;
+  let stopCheckpointChanged = false;
   if (
     message &&
     !message.method &&
@@ -652,10 +772,18 @@ function processBridgeOutputLine(line: string): string[] {
     } else {
       commitPendingPolicyRequest(message.id);
     }
+    releaseForkSlotByRequestId(message.id);
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
       pendingThreadTeardowns.delete(message.id);
       if (!message.error) {
+        if (pendingTeardown.method === "thread/stop" && message.result && typeof message.result === "object") {
+          const pendingCheckpoint = turnCheckpointByThread.get(pendingTeardown.threadId);
+          if (pendingCheckpoint !== undefined && message.result.providerCheckpointId === undefined) {
+            message.result.providerCheckpointId = pendingCheckpoint;
+            stopCheckpointChanged = true;
+          }
+        }
         teardownDeltaLines = commitThreadTeardown(pendingTeardown);
       }
     }
@@ -663,6 +791,17 @@ function processBridgeOutputLine(line: string): string[] {
       delete message.result;
       message.error = { code: -32000, message: MODEL_LIST_FALLBACK_ERROR };
       modelListChanged = true;
+    }
+    if (
+      pendingInitializeRequestIds.delete(message.id) &&
+      !message.error &&
+      process.env[AGY_ACP_PROXY_SWITCH_ENV] !== "0" &&
+      message.result?.capabilities &&
+      typeof message.result.capabilities === "object" &&
+      message.result.capabilities.fork === "tip"
+    ) {
+      message.result.capabilities.fork = "checkpoint";
+      initializeChanged = true;
     }
   }
   getSessionInstructions().processStdoutMessage(message);
@@ -686,7 +825,9 @@ function processBridgeOutputLine(line: string): string[] {
   // Run after quotaLimits so synthetic auto-compaction items never clear a buffered
   // quota notice, and so quota exhaustion during manual /compact closes as failed.
   const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
+  let checkpointChanged = false;
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
+    checkpointChanged = applyTurnCheckpoints(params.threadId, params.deltas);
     // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker,
     // keyed per thread so interleaved messages from other threads cannot clobber the opening marker.
     const wasOpeningIdentity = openingIdentityThreads.delete(params.threadId);
@@ -705,9 +846,19 @@ function processBridgeOutputLine(line: string): string[] {
       notifyThreadLifecycle("onSessionEnded", params.threadId);
     }
   }
-  const responseLine = profileChanged || modelListChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
-    ? JSON.stringify(message)
-    : line;
+  const responseLine =
+    profileChanged ||
+    modelListChanged ||
+    initializeChanged ||
+    stopCheckpointChanged ||
+    modesChanged ||
+    descriptionsChanged ||
+    compactionChanged ||
+    checkpointChanged ||
+    tasksChanged ||
+    streamChanged
+      ? JSON.stringify(message)
+      : line;
   return teardownDeltaLines.length > 0 ? [...teardownDeltaLines, responseLine] : [responseLine];
 }
 
@@ -733,7 +884,7 @@ interface ThreadLifecycle {
 const hostThreadCollections = [
   commandDescriptionsThreads,
   sandboxEscapeByThread, threadCwds, openAssistantStreams, nativeAutoOffered, nativeAutoWarned,
-  openingIdentityThreads,
+  openingIdentityThreads, turnCheckpointByThread, liveProviderThreadByThreadId,
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
@@ -749,6 +900,13 @@ const hostThreadState: ThreadLifecycle = {
     pendingPolicyThreadByRequestId.clear();
     pendingThreadTeardowns.clear();
     pendingModelListRequestIds.clear();
+    pendingInitializeRequestIds.clear();
+    for (const active of activeForkBySource.values()) {
+      clearPendingForkPoint(active.stateDir, active.sourceProviderThreadId);
+    }
+    activeForkBySource.clear();
+    activeForkSourceByRequestId.clear();
+    queuedForkLinesBySource.clear();
     unscopedSandboxEscapeIds.clear();
   },
 };
@@ -783,9 +941,17 @@ function disposeTracker(): void {
   proxyHostCacheDir = undefined;
 }
 
-function writeRequestError({ id, message }: { id: string | number; message: string }): void {
+function writeRequestError({
+  id,
+  message,
+  code = -32000,
+}: {
+  id: string | number;
+  message: string;
+  code?: number;
+}): void {
   const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-  write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
+  write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
 }
 
 function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typeof parseMaintenanceRequest>>): void {
@@ -843,6 +1009,7 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
   if (maintenanceRequest.method === "provider/installation/status") {
     void readAntigravityInstallationStatus({
       ...probeOptions,
+      requirement: maintenanceRequest.requirement,
       checkUpdates: maintenanceRequest.checkUpdates ?? true,
     }).then(result => {
       write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
@@ -903,11 +1070,19 @@ export const experimental_providerBridge = {
     const emptyImageError = findEmptyLocalImageError(parsed);
     if (emptyImageError) return writeRequestError(emptyImageError);
 
-    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
+    const request = parsed as {
+      id?: unknown;
+      method?: unknown;
+      params?: { threadId?: unknown; sourceProviderThreadId?: unknown; sourceProviderCheckpointId?: unknown };
+    } | null;
     const method = typeof request?.method === "string" ? request.method : undefined;
     const id = request?.id;
     const hasRequestId = typeof id === "string" || typeof id === "number";
     const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
+    const sourceProviderThreadId =
+      typeof request?.params?.sourceProviderThreadId === "string" && request.params.sourceProviderThreadId.length > 0
+        ? request.params.sourceProviderThreadId
+        : undefined;
     // Defer destructive request-form thread/stop and thread/discard teardown until the SDK accepts it;
     // notification-form messages (no id) never receive a reply and release immediately.
     if ((method === "thread/stop" || method === "thread/discard") && threadId !== undefined) {
@@ -930,77 +1105,152 @@ export const experimental_providerBridge = {
       return;
     }
 
-    // Admission checks the original launch profile before the request can change runtime state.
-    const profile = getProfileBindings();
-    const profileError = profile.handleRequest(parsed);
-    if (profileError) return writeRequestError(profileError);
-
-    let stagedPendingPolicy = false;
-    let trackedModelList = false;
-    try {
-      // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
-      const defaults = applyAntigravityDefaults(line, parsed);
-      const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed, {
-        pendingSubagentsDisabled: threadId !== undefined && hasPendingSubagentsDisabled(threadId),
-      });
-      if (preparedSubagent.policyError) {
-        profile.rollbackPending(preparedSubagent.policyError.id);
-        return writeRequestError(preparedSubagent.policyError);
-      }
-      const enriched = preparedSubagent.parsed;
-      const maintenanceRequest = parseMaintenanceRequest(enriched);
-      if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
-
-      // Phase 3: stage the launch and pending policy inputs, then forward to the SDK.
-      const coordinator = getSessionInstructions();
-      resolveAntigravityLaunchSpec(enriched, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
-      const sessionError = coordinator.handleInboundRequest(enriched, proxyStateDir);
-      if (sessionError) {
-        profile.rollbackPending(sessionError.id);
-        coordinator.rollbackPending(sessionError.id, proxyStateDir);
-        return writeRequestError(sessionError);
-      }
-      const metadataInput = extractHostThreadMetadataInput(defaults.parsed);
-      if (threadId !== undefined && isPolicyCommitMethod(method)) {
-        if (hasRequestId) {
-          stagePendingPolicyRequest({
-            id,
-            method,
-            threadId,
-            subagentInput: preparedSubagent.policyInput,
-            initialSubagentPolicy: preparedSubagent.nextPolicy,
-            metadata: metadataInput,
-          });
-          stagedPendingPolicy = true;
-        } else {
-          preparedSubagent.commit();
-          applyHostThreadMetadataInput(threadId, metadataInput, { clearNativeAuto: true });
+    // Serialize concurrent thread/fork calls targeting the same source session so a staged checkpoint
+    // fork point can never race with or be consumed by another fork of the same source session.
+    let forkSlotClaimed = false;
+    if (method === "thread/fork" && sourceProviderThreadId !== undefined && hasRequestId) {
+      if (activeForkBySource.has(sourceProviderThreadId)) {
+        let queued = queuedForkLinesBySource.get(sourceProviderThreadId);
+        if (!queued) {
+          queued = [];
+          queuedForkLinesBySource.set(sourceProviderThreadId, queued);
         }
+        queued.push(line);
+        return;
       }
-      const outboundLine = mapPromptMode(
-        enriched === null ? line : JSON.stringify(enriched),
-        enriched,
-        threadId !== undefined && !metadataInput.clearNativeAutoOffered && nativeAutoOffered.has(threadId),
-      );
-      getAutoCompactionTracker().handleInboundRequest(enriched);
-      const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
-      if (closeDeltas.length > 0 && threadId !== undefined) {
-        const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-        write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
+      activeForkBySource.set(sourceProviderThreadId, {
+        requestId: id,
+        sourceProviderThreadId,
+        stateDir: proxyStateDir,
+      });
+      activeForkSourceByRequestId.set(id, sourceProviderThreadId);
+      forkSlotClaimed = true;
+    }
+
+    let forwardedToSdk = false;
+    try {
+      // Admission checks the original launch profile before the request can change runtime state.
+      const profile = getProfileBindings();
+      const profileError = profile.handleRequest(parsed);
+      if (profileError) return writeRequestError(profileError);
+
+      let stagedPendingPolicy = false;
+      let trackedModelList = false;
+      let trackedInitialize = false;
+      try {
+        // Phase 2: pure enrichment against accepted thread state (never mutating live maps).
+        const defaults = applyAntigravityDefaults(line, parsed);
+        const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed, {
+          pendingSubagentsDisabled: threadId !== undefined && hasPendingSubagentsDisabled(threadId),
+        });
+        if (preparedSubagent.policyError) {
+          profile.rollbackPending(preparedSubagent.policyError.id);
+          return writeRequestError(preparedSubagent.policyError);
+        }
+        let enriched: unknown = preparedSubagent.parsed;
+        const maintenanceRequest = parseMaintenanceRequest(enriched);
+        if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
+
+        // Phase 3: stage the launch and pending policy inputs, then forward to the SDK.
+        const coordinator = getSessionInstructions();
+        resolveAntigravityLaunchSpec(enriched, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
+        const sessionError = coordinator.handleInboundRequest(enriched, proxyStateDir);
+        if (sessionError) {
+          profile.rollbackPending(sessionError.id);
+          coordinator.rollbackPending(sessionError.id, proxyStateDir);
+          return writeRequestError(sessionError);
+        }
+        if (method === "thread/fork" && enriched && typeof enriched === "object" && !Array.isArray(enriched)) {
+          const forkRecord = enriched as Record<string, any>;
+          const forkParams = forkRecord.params && typeof forkRecord.params === "object" && !Array.isArray(forkRecord.params)
+            ? (forkRecord.params as Record<string, any>)
+            : null;
+          const rawCheckpointId = forkParams?.sourceProviderCheckpointId;
+          if (rawCheckpointId === undefined) {
+            if (sourceProviderThreadId !== undefined) clearPendingForkPoint(proxyStateDir, sourceProviderThreadId);
+          } else if (typeof rawCheckpointId === "string") {
+            const checkpointId = rawCheckpointId.trim();
+            const rollbackFork = (code: number, message: string) => {
+              if (hasRequestId) {
+                profile.rollbackPending(id);
+                coordinator.rollbackPending(id, proxyStateDir);
+                writeRequestError({ id, code, message });
+              }
+            };
+            if (checkpointId.length === 0) {
+              return rollbackFork(
+                INVALID_PARAMS_ERROR_CODE,
+                'Invalid params for "thread/fork": sourceProviderCheckpointId must be a non-empty string',
+              );
+            }
+            if (sourceProviderThreadId !== undefined && isLiveSourceSessionUnproxied(sourceProviderThreadId)) {
+              return rollbackFork(FORK_CHECKPOINT_UNSUPPORTED_CODE, CHECKPOINT_FORK_LIVE_UNPROXIED_SOURCE);
+            }
+            if (
+              !isAgyAcpProxyActiveForRequest(enriched) ||
+              !proxyStateDir ||
+              sourceProviderThreadId === undefined ||
+              !isSafeProxyStateId(sourceProviderThreadId) ||
+              !writePendingForkPoint(proxyStateDir, sourceProviderThreadId, checkpointId)
+            ) {
+              return rollbackFork(FORK_CHECKPOINT_UNSUPPORTED_CODE, CHECKPOINT_FORK_PROXY_UNAVAILABLE);
+            }
+            const { sourceProviderCheckpointId: _stripped, ...restParams } = forkParams!;
+            enriched = { ...forkRecord, params: restParams };
+          }
+        }
+        const metadataInput = extractHostThreadMetadataInput(defaults.parsed);
+        if (threadId !== undefined && isPolicyCommitMethod(method)) {
+          if (hasRequestId) {
+            stagePendingPolicyRequest({
+              id,
+              method,
+              threadId,
+              subagentInput: preparedSubagent.policyInput,
+              initialSubagentPolicy: preparedSubagent.nextPolicy,
+              metadata: metadataInput,
+            });
+            stagedPendingPolicy = true;
+          } else {
+            preparedSubagent.commit();
+            applyHostThreadMetadataInput(threadId, metadataInput, { clearNativeAuto: true });
+          }
+        }
+        const outboundLine = mapPromptMode(
+          enriched === null ? line : JSON.stringify(enriched),
+          enriched,
+          threadId !== undefined && !metadataInput.clearNativeAutoOffered && nativeAutoOffered.has(threadId),
+        );
+        getAutoCompactionTracker().handleInboundRequest(enriched);
+        const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
+        if (closeDeltas.length > 0 && threadId !== undefined) {
+          const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
+          write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
+        }
+        warnIfNativeAutoUnavailable(enriched);
+        if (method === "model/list" && hasRequestId) {
+          pendingModelListRequestIds.add(id);
+          trackedModelList = true;
+        }
+        if (method === "initialize" && hasRequestId) {
+          pendingInitializeRequestIds.add(id);
+          trackedInitialize = true;
+        }
+        experimental_acpProviderBridge.handleLine(outboundLine);
+        forwardedToSdk = true;
+      } catch (error) {
+        if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
+        if (trackedModelList && hasRequestId) pendingModelListRequestIds.delete(id);
+        if (trackedInitialize && hasRequestId) pendingInitializeRequestIds.delete(id);
+        if (!hasRequestId) throw error;
+        profile.rollbackPending(id);
+        sessionInstructions?.rollbackPending(id, proxyStateDir);
+        writeRequestError({ id, message: error instanceof Error ? error.message : "Antigravity bridge request failed." });
       }
-      warnIfNativeAutoUnavailable(enriched);
-      if (method === "model/list" && hasRequestId) {
-        pendingModelListRequestIds.add(id);
-        trackedModelList = true;
+    } finally {
+      if (forkSlotClaimed && !forwardedToSdk && hasRequestId) {
+        releaseForkSlotByRequestId(id);
       }
-      experimental_acpProviderBridge.handleLine(outboundLine);
-    } catch (error) {
-      if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
-      if (trackedModelList && hasRequestId) pendingModelListRequestIds.delete(id);
-      if (!hasRequestId) throw error;
-      profile.rollbackPending(id);
-      sessionInstructions?.rollbackPending(id, proxyStateDir);
-      writeRequestError({ id, message: error instanceof Error ? error.message : "Antigravity bridge request failed." });
     }
   },
 };

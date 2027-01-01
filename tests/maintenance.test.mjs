@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MINIMUM_CHECKPOINT_FORK_AGY_VERSION,
   MINIMUM_SUPPORTED_AGY_VERSION,
   planAntigravityInstallationRun,
   readAntigravityHealth,
@@ -244,4 +245,44 @@ test('passes windowsHide: true and sanitized env when probing agy --version', as
   assert.deepEqual(calls[0].args, ['--version']);
   assert.equal(calls[0].opts?.windowsHide, true);
   assert.equal(calls[0].opts?.env?.ELECTRON_RUN_AS_NODE, undefined);
+});
+
+test('enforces agy 1.5.28+ minimum version when requirement is thread_rewind', async () => {
+  const missing = await readAntigravityInstallationStatus({
+    platform: 'darwin',
+    requirement: 'thread_rewind',
+    resolveCommand: () => null,
+  });
+  assert.equal(missing.installed, false);
+  assert.equal(missing.minimumSupportedVersion, MINIMUM_CHECKPOINT_FORK_AGY_VERSION);
+
+  const tooOld = await readAntigravityInstallationStatus({
+    requirement: 'thread_rewind',
+    resolveCommand: () => '/usr/local/bin/agy',
+    execFile: async () => ({ stdout: '1.5.27\n', stderr: '' }),
+  });
+  assert.equal(tooOld.currentVersion, '1.5.27');
+  assert.equal(tooOld.minimumSupportedVersion, '1.5.28');
+  assert.equal(tooOld.versionUnsupported, true);
+  assert.equal(tooOld.needsUpdate, true);
+
+  const unparseable = await readAntigravityInstallationStatus({
+    requirement: 'thread_rewind',
+    resolveCommand: () => '/usr/local/bin/agy',
+    execFile: async () => ({ stdout: 'dev-build\n', stderr: '' }),
+  });
+  assert.equal(unparseable.currentVersion, null);
+  assert.equal(unparseable.minimumSupportedVersion, '1.5.28');
+  assert.equal(unparseable.versionUnsupported, true);
+  assert.equal(unparseable.needsUpdate, true);
+
+  const supported = await readAntigravityInstallationStatus({
+    requirement: 'thread_rewind',
+    resolveCommand: () => '/usr/local/bin/agy',
+    execFile: async () => ({ stdout: '1.5.28\n', stderr: '' }),
+  });
+  assert.equal(supported.currentVersion, '1.5.28');
+  assert.equal(supported.minimumSupportedVersion, '1.5.28');
+  assert.equal(supported.versionUnsupported, false);
+  assert.equal(supported.needsUpdate, false);
 });

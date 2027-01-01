@@ -387,7 +387,7 @@ export default async function antigravity(bb: BbPluginApi) {
     capabilities: {
       supportsServiceTier: false,
       supportsNativeUserQuestion: true,
-      fork: "tip",
+      fork: "checkpoint",
       supportsManualCompaction: true,
       supportsThreadArchive: false,
       supportsThreadRename: false,

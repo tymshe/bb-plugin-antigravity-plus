@@ -16,7 +16,7 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 ## Keep threads, commands, and accounts intact
 
-- **Fork, compact, and switch accounts.** Tip-fork threads, verify `/compact`, show auto-compaction cards, sync workspace moves, refresh instructions on resume/fork, and reload on `agy acp --login` (or `bb antigravity-plus reload-auth`).
+- **Fork, compact, and switch accounts.** Fork or rewind threads from earlier turns (`agy 1.5.28+`) or at the tip, verify `/compact`, show auto-compaction cards, sync workspace moves, refresh instructions on resume/fork, and reload on `agy acp --login` (or `bb antigravity-plus reload-auth`).
 - **Trust what commands are doing.** Show command summaries, **Outside of sandbox** badges, sandbox-only approval, background banners, and flat completed turns.
 - **Manage `agy` inside BB.** Check sign-in without spending tokens, install or run `agy update`, and load enabled `agy` plugin skills in `/`.
 
@@ -24,4 +24,4 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 **Accept edits** asks on non-edit requests, **Auto** escalates edge cases, **Full access** approves all requests, and `/plan` is guidance only. New threads inherit your [Antigravity CLI sandbox](https://antigravity.google/docs/sandbox/?tab=cli) unless toggled on.
 
-Requires BB 0.50+, Node.js 22+, and signed-in `agy` 1.5.0+ on macOS, Linux, or Windows (verified up to BB 0.52 and `agy` 1.6.4; `1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question`, `1.5.23+` for native `session/fork`). Forks at the latest message only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.
+Requires BB 0.50+, Node.js 22+, and signed-in `agy` 1.5.0+ on macOS, Linux, or Windows (verified up to BB 0.52 and `agy` 1.6.7; `1.5.4+` for Auto, `1.5.14+` for `/compact`, `1.5.18+` for `ask_question`, `1.5.23+` for native `session/fork`, `1.5.28+` for checkpoint forking and rewind). Service tiers and archive or rename sync are unavailable.
