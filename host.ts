@@ -654,9 +654,11 @@ function processBridgeOutputLine(line: string): string[] {
     checkpointFork.noteIdentity(message.params.threadId, message.params.providerThreadId);
   }
   if (interceptApprovalMessage(message)) return [];
-  // Run profileBindings before settling policy commits and sessionInstructions so a reply
-  // rewritten into STATE_ERROR or MISMATCH discards pending policy and preserves releasedThreads.
+  // Run profileBindings and checkpointFork settlement before settling policy commits and
+  // sessionInstructions so a reply rewritten into STATE_ERROR, MISMATCH, or unconsumed-checkpoint
+  // -32003 discards pending policy and does not commit liveThreads or drop releasedThreads.
   const profileChanged = getProfileBindings().processStdoutMessage(message);
+  const forkReplyChanged = checkpointFork.settleForkReply(message);
   let teardownDeltaLines: string[] = [];
   let modelListChanged = false;
   let failedTurnStartThreadId: string | undefined;
@@ -681,7 +683,6 @@ function processBridgeOutputLine(line: string): string[] {
     } else {
       commitPendingPolicyRequest(message.id);
     }
-    checkpointFork.releaseForkSlot(message.id);
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
       pendingThreadTeardowns.delete(message.id);
@@ -749,6 +750,7 @@ function processBridgeOutputLine(line: string): string[] {
   }
   const responseLine =
     profileChanged ||
+    forkReplyChanged ||
     modelListChanged ||
     initializeChanged ||
     stopCheckpointChanged ||

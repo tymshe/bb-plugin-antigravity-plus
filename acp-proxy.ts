@@ -1181,7 +1181,7 @@ export interface AgyAcpProxyOptions {
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
   /** Consumes an optional host-staged per-turn fork point (`messageId`) for `session/fork`. */
-  consumeForkPoint?(sourceSessionId: string): PendingForkPointResult;
+  consumeForkPoint?(sourceSessionId: string, cwd?: string): PendingForkPointResult;
   /** Syncs a conversation's persisted primary workspace directory before session/resume or session/load. */
   syncWorkspace?(sessionId: string, cwd: string): void;
   project?: AgyProjects;
@@ -1292,7 +1292,8 @@ export class AgyAcpProxy {
         case "session/fork": {
           this.disqualifyEphemeralSession();
           const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-          const pendingFork = sourceId ? this.options.consumeForkPoint?.(sourceId) : undefined;
+          const forkCwd = typeof params.cwd === "string" ? params.cwd : undefined;
+          const pendingFork = sourceId ? this.options.consumeForkPoint?.(sourceId, forkCwd) : undefined;
           if (pendingFork?.kind === "corrupt") {
             this.options.toClient(JSON.stringify({
               jsonrpc: "2.0",
@@ -2468,7 +2469,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
     ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
     ...(!ephemeralDiscovery && stateDir !== undefined ? {
-      consumeForkPoint: (sourceId: string) => consumePendingForkPoint(stateDir, sourceId, log),
+      consumeForkPoint: (sourceId: string, forkCwd?: string) => consumePendingForkPoint(stateDir, sourceId, forkCwd, log),
     } : {}),
     ...(Database && ephemeralDiscovery ? {
       deleteEphemeralSession: (sessionId: string) => cleanupEphemeralDiscoverySession(appDataDir, sessionId, Database, log),

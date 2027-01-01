@@ -1,4 +1,5 @@
-import { rmSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import {
@@ -36,6 +37,8 @@ const CHECKPOINT_FORK_PROXY_UNAVAILABLE =
   "Checkpoint forking requires the Antigravity ACP proxy and a writable plugin state directory. Unset BB_AGY_ACP_PROXY=0 and retry.";
 const CHECKPOINT_FORK_LIVE_UNPROXIED_SOURCE =
   "Cannot fork at a checkpoint while the source session is running without the ACP proxy wrapper. Stop the source thread (`bb thread stop`) with the ACP proxy enabled, then retry.";
+const CHECKPOINT_FORK_UNCONSUMED =
+  "Checkpoint fork was not applied by the Antigravity ACP proxy; refusing silent tip-fork result.";
 
 const pendingForkPointSchema = z.object({
   version: z.literal(1),
@@ -51,19 +54,33 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function pendingForkPointFile(stateDir: string | undefined, sourceSessionId: unknown): string | undefined {
+function forkCwdDigest(cwd: unknown): string {
+  if (typeof cwd !== "string" || cwd.length === 0) return "default";
+  return createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+}
+
+function forkSlotKey(sourceSessionId: string, cwd: unknown): string {
+  return `${sourceSessionId}\0${forkCwdDigest(cwd)}`;
+}
+
+function pendingForkPointFile(
+  stateDir: string | undefined,
+  sourceSessionId: unknown,
+  cwd?: unknown,
+): string | undefined {
   return stateDir && isSafeProxyStateId(sourceSessionId)
-    ? join(stateDir, PENDING_DIR_NAME, `${PENDING_FORK_PREFIX}${sourceSessionId}.json`)
+    ? join(stateDir, PENDING_DIR_NAME, `${PENDING_FORK_PREFIX}${sourceSessionId}-${forkCwdDigest(cwd)}.json`)
     : undefined;
 }
 
-/** Stages a per-turn fork point (`messageId`) for a `session/fork` call targeting `sourceSessionId`. */
+/** Stages a per-turn fork point (`messageId`) for a `session/fork` call targeting `(sourceSessionId, cwd)`. */
 export function writePendingForkPoint(
   stateDir: string | undefined,
   sourceSessionId: string,
   messageId: string,
+  cwd?: string,
 ): boolean {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
+  const file = pendingForkPointFile(stateDir, sourceSessionId, cwd);
   const trimmed = messageId.trim();
   if (!file || !stateDir || trimmed.length === 0) return false;
   const serialized = `${JSON.stringify({ version: 1, messageId: trimmed })}\n`;
@@ -76,19 +93,26 @@ export function writePendingForkPoint(
   }
 }
 
-export function clearPendingForkPoint(stateDir: string | undefined, sourceSessionId: unknown): void {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
+export function clearPendingForkPoint(
+  stateDir: string | undefined,
+  sourceSessionId: unknown,
+  cwd?: unknown,
+): void {
+  const file = pendingForkPointFile(stateDir, sourceSessionId, cwd);
   if (!file) return;
   try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
 }
 
-/** Reads and unlinks a staged checkpoint fork point for `sourceSessionId`, failing closed on corruption. */
+/** Reads and unlinks a staged checkpoint fork point for `(sourceSessionId, cwd)`, failing closed on corruption. */
 export function consumePendingForkPoint(
   stateDir: string | undefined,
   sourceSessionId: unknown,
-  log: (message: string) => void = () => {},
+  cwdOrLog?: string | ((message: string) => void),
+  maybeLog?: (message: string) => void,
 ): PendingForkPointResult {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
+  const cwd = typeof cwdOrLog === "string" ? cwdOrLog : undefined;
+  const log = typeof cwdOrLog === "function" ? cwdOrLog : (maybeLog ?? (() => {}));
+  const file = pendingForkPointFile(stateDir, sourceSessionId, cwd);
   if (!file) return { kind: "none" };
   const read = readBoundedRegularFile(file, MAX_FORK_POINT_FILE_BYTES);
   if (!read.ok) {
@@ -166,10 +190,19 @@ function readSourceProviderThreadId(parsed: unknown): string | undefined {
     : undefined;
 }
 
+function readForkCwd(parsed: unknown): string | undefined {
+  if (!isPlainRecord(parsed)) return undefined;
+  const params = isPlainRecord(parsed.params) ? parsed.params : undefined;
+  return typeof params?.cwd === "string" && params.cwd.length > 0 ? params.cwd : undefined;
+}
+
 interface ActiveForkSlot {
   readonly requestId: string | number;
+  readonly slotKey: string;
   readonly sourceProviderThreadId: string;
+  readonly cwd: string | undefined;
   readonly stateDir: string | undefined;
+  checkpointStaged: boolean;
 }
 
 export type ForkSlotClaimResult =
@@ -199,9 +232,9 @@ export function createCheckpointForkController(options: CheckpointForkController
   const turnCheckpointByThread = new Map<string, string>();
   const manualCompactionThreads = new Set<string>();
   const liveProviderThreadByThreadId = new Map<string, string>();
-  const activeForkBySource = new Map<string, ActiveForkSlot>();
-  const activeForkSourceByRequestId = new Map<string | number, string>();
-  const queuedForkLinesBySource = new Map<string, string[]>();
+  const activeForkByKey = new Map<string, ActiveForkSlot>();
+  const activeForkKeyByRequestId = new Map<string | number, string>();
+  const queuedForkLinesByKey = new Map<string, string[]>();
 
   function isLiveSourceSessionUnproxied(sourceProviderThreadId: string): boolean {
     for (const [ownerThreadId, providerThreadId] of liveProviderThreadByThreadId) {
@@ -218,6 +251,22 @@ export function createCheckpointForkController(options: CheckpointForkController
     liveProviderThreadByThreadId.delete(threadId);
   }
 
+  function releaseForkSlot(requestId: string | number): void {
+    const slotKey = activeForkKeyByRequestId.get(requestId);
+    if (slotKey === undefined) return;
+    activeForkKeyByRequestId.delete(requestId);
+    const active = activeForkByKey.get(slotKey);
+    if (active?.requestId === requestId) {
+      activeForkByKey.delete(slotKey);
+      clearPendingForkPoint(active.stateDir, active.sourceProviderThreadId, active.cwd);
+    }
+    const queued = queuedForkLinesByKey.get(slotKey);
+    if (!queued || queued.length === 0) return;
+    const nextLine = queued.shift()!;
+    if (queued.length === 0) queuedForkLinesByKey.delete(slotKey);
+    queueMicrotask(() => options.replayQueuedLine(nextLine));
+  }
+
   return {
     claimOrQueueFork(line: string, parsed: unknown): ForkSlotClaimResult {
       if (!isPlainRecord(parsed) || parsed.method !== "thread/fork") {
@@ -228,38 +277,54 @@ export function createCheckpointForkController(options: CheckpointForkController
       if (id === undefined || sourceProviderThreadId === undefined) {
         return { kind: "proceed", slotClaimed: false };
       }
-      if (activeForkBySource.has(sourceProviderThreadId)) {
-        let queued = queuedForkLinesBySource.get(sourceProviderThreadId);
+      const cwd = readForkCwd(parsed);
+      const slotKey = forkSlotKey(sourceProviderThreadId, cwd);
+      if (activeForkByKey.has(slotKey)) {
+        let queued = queuedForkLinesByKey.get(slotKey);
         if (!queued) {
           queued = [];
-          queuedForkLinesBySource.set(sourceProviderThreadId, queued);
+          queuedForkLinesByKey.set(slotKey, queued);
         }
         queued.push(line);
         return { kind: "queued" };
       }
-      activeForkBySource.set(sourceProviderThreadId, {
+      activeForkByKey.set(slotKey, {
         requestId: id,
+        slotKey,
         sourceProviderThreadId,
+        cwd,
         stateDir: options.getStateDir(),
+        checkpointStaged: false,
       });
-      activeForkSourceByRequestId.set(id, sourceProviderThreadId);
+      activeForkKeyByRequestId.set(id, slotKey);
       return { kind: "proceed", slotClaimed: true };
     },
 
-    releaseForkSlot(requestId: string | number): void {
-      const sourceProviderThreadId = activeForkSourceByRequestId.get(requestId);
-      if (sourceProviderThreadId === undefined) return;
-      activeForkSourceByRequestId.delete(requestId);
-      const active = activeForkBySource.get(sourceProviderThreadId);
-      if (active?.requestId === requestId) {
-        activeForkBySource.delete(sourceProviderThreadId);
-        clearPendingForkPoint(active.stateDir, sourceProviderThreadId);
+    releaseForkSlot,
+
+    /**
+     * Settles an outbound reply for an in-flight `thread/fork`, failing closed with `-32003` if a
+     * staged checkpoint fork file was never consumed by the ACP proxy before a non-error reply,
+     * and releases the fork slot to drain any queued forks for the same `(sourceSessionId, cwd)`.
+     */
+    settleForkReply(message: unknown): boolean {
+      if (!isPlainRecord(message) || message.method !== undefined) return false;
+      const id = readRequestId(message);
+      if (id === undefined || (!("result" in message) && !("error" in message))) return false;
+      const slotKey = activeForkKeyByRequestId.get(id);
+      if (slotKey === undefined) return false;
+      const active = activeForkByKey.get(slotKey);
+      let rewritten = false;
+      if (active?.requestId === id && active.checkpointStaged && message.error === undefined) {
+        const stagedFile = pendingForkPointFile(active.stateDir, active.sourceProviderThreadId, active.cwd);
+        if (stagedFile !== undefined && existsSync(stagedFile)) {
+          delete message.result;
+          message.error = { code: FORK_CHECKPOINT_UNSUPPORTED_CODE, message: CHECKPOINT_FORK_UNCONSUMED };
+          rewritten = true;
+        }
       }
-      const queued = queuedForkLinesBySource.get(sourceProviderThreadId);
-      if (!queued || queued.length === 0) return;
-      const nextLine = queued.shift()!;
-      if (queued.length === 0) queuedForkLinesBySource.delete(sourceProviderThreadId);
-      queueMicrotask(() => options.replayQueuedLine(nextLine));
+      releaseForkSlot(id);
+      return rewritten;
     },
 
     prepareForkRequest(enriched: unknown): PrepareForkRequestResult {
@@ -270,15 +335,16 @@ export function createCheckpointForkController(options: CheckpointForkController
       if (!forkParams) return { kind: "proceed", enriched };
       const id = readRequestId(enriched);
       const sourceProviderThreadId = readSourceProviderThreadId(enriched);
+      const cwd = readForkCwd(enriched);
       const stateDir = options.getStateDir();
       const rawCheckpointId = forkParams.sourceProviderCheckpointId;
 
       if (rawCheckpointId === undefined) {
-        if (sourceProviderThreadId !== undefined) clearPendingForkPoint(stateDir, sourceProviderThreadId);
+        if (sourceProviderThreadId !== undefined) clearPendingForkPoint(stateDir, sourceProviderThreadId, cwd);
         return { kind: "proceed", enriched };
       }
       if (typeof rawCheckpointId !== "string" || rawCheckpointId.trim().length === 0) {
-        if (sourceProviderThreadId !== undefined) clearPendingForkPoint(stateDir, sourceProviderThreadId);
+        if (sourceProviderThreadId !== undefined) clearPendingForkPoint(stateDir, sourceProviderThreadId, cwd);
         return {
           kind: "error",
           id,
@@ -300,7 +366,7 @@ export function createCheckpointForkController(options: CheckpointForkController
         !stateDir ||
         sourceProviderThreadId === undefined ||
         !isSafeProxyStateId(sourceProviderThreadId) ||
-        !writePendingForkPoint(stateDir, sourceProviderThreadId, checkpointId)
+        !writePendingForkPoint(stateDir, sourceProviderThreadId, checkpointId, cwd)
       ) {
         return {
           kind: "error",
@@ -308,6 +374,11 @@ export function createCheckpointForkController(options: CheckpointForkController
           code: FORK_CHECKPOINT_UNSUPPORTED_CODE,
           message: CHECKPOINT_FORK_PROXY_UNAVAILABLE,
         };
+      }
+      if (id !== undefined) {
+        const slotKey = activeForkKeyByRequestId.get(id);
+        const active = slotKey !== undefined ? activeForkByKey.get(slotKey) : undefined;
+        if (active?.requestId === id) active.checkpointStaged = true;
       }
       const { sourceProviderCheckpointId: _stripped, ...restParams } = forkParams;
       return { kind: "proceed", enriched: { ...enriched, params: restParams } };
@@ -411,12 +482,12 @@ export function createCheckpointForkController(options: CheckpointForkController
       turnCheckpointByThread.clear();
       manualCompactionThreads.clear();
       liveProviderThreadByThreadId.clear();
-      for (const active of activeForkBySource.values()) {
-        clearPendingForkPoint(active.stateDir, active.sourceProviderThreadId);
+      for (const active of activeForkByKey.values()) {
+        clearPendingForkPoint(active.stateDir, active.sourceProviderThreadId, active.cwd);
       }
-      activeForkBySource.clear();
-      activeForkSourceByRequestId.clear();
-      queuedForkLinesBySource.clear();
+      activeForkByKey.clear();
+      activeForkKeyByRequestId.clear();
+      queuedForkLinesByKey.clear();
     },
   };
 }

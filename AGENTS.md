@@ -132,11 +132,11 @@ resumes, forks, changes accounts, or shuts down.
   `provider.error` with `settlesTurn: true`), attaches `providerCheckpointId`
   on non-failed, non-compaction `turn.boundary` deltas and `intent: "interrupt"`
   `thread/stop` replies (never `intent: "release"`), serializes concurrent
-  `thread/fork` calls per `sourceProviderThreadId`, rejects invalid/non-string
-  checkpoints with `-32602`, stages `pending/fork-<sourceSessionId>.json`
-  (`0600`, 16 KiB cap) while failing closed with `-32003` when unproxied or
-  unstageable, and exports `consumePendingForkPoint` and `withForkPoint` for
-  `acp-proxy.ts`.
+  `thread/fork` calls per `(sourceProviderThreadId, cwd)`, rejects invalid/non-string
+  checkpoints with `-32602`, stages `pending/fork-<sourceSessionId>-<cwdHash>.json`
+  (`0600`, 16 KiB cap) while failing closed with `-32003` when unproxied,
+  unstageable, or unconsumed on a non-error `thread/fork` reply, and exports
+  `consumePendingForkPoint` and `withForkPoint` for `acp-proxy.ts`.
 - `acp-proxy.ts` owns restore, tip and checkpoint fork (consuming staged fork
   points from `checkpoint-fork.ts`, forwarding `_meta.jetbrains.air.fork: { messageId }` on `agy 1.5.28+` native `session/fork` without leaking it into `openInProject`'s `session/resume`, and failing closed with `-32003` on older CLIs, SQLite fallback, or corrupt staged files), instruction persistence and refresh
   (capturing `session/new` `_meta` instructions, falling back to
@@ -228,7 +228,7 @@ resumes, forks, changes accounts, or shuts down.
 | Argument-vector subprocesses (`windowsHide: true`, no shell), sanitized probes, and newline-only framing (no `node:readline`) | Release gate (`scripts/subprocess-policy.mjs`) and host/proxy/probe tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation, host RPC schemas, and no `as any` in `agy-projects.ts`/`auth-state.ts`/`auth-reload.ts`/`dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `agy-projects.ts`/`auth-state.ts`/`auth-reload.ts`/`checkpoint-fork.ts`/`dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts`/`subagents.ts`/`quota-limit.ts`/`runtime-primitives.ts`/`swarm-*.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 

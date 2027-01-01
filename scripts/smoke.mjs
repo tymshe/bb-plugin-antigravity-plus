@@ -57,7 +57,8 @@ function request(method, params) {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
 }
-const timeout = setTimeout(() => { child.kill(); process.exitCode = 1; }, 60000);
+const timeoutMs = process.argv.includes('--fork') ? 120_000 : 60_000;
+const timeout = setTimeout(() => { child.kill(); process.exitCode = 1; }, timeoutMs);
 child.on('error', () => { for (const p of pending.values()) p.reject(new Error('Could not launch agy')); });
 child.on('exit', () => { for (const p of pending.values()) p.reject(new Error('ACP exited before completing')); });
 try {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -105,15 +105,21 @@ test('pending fork point storage writes atomically, unlinks on consume, rejects 
 
   const pendingDir = join(stateDir, 'pending');
   mkdirSync(pendingDir, { recursive: true });
-  const badFile = join(pendingDir, 'fork-corrupt-session.json');
+  const badFile = join(pendingDir, 'fork-corrupt-session-default.json');
   writeFileSync(badFile, '{not-json');
   assert.deepEqual(consumePendingForkPoint(stateDir, 'corrupt-session'), { kind: 'corrupt' });
   assert.equal(existsSync(badFile), false, 'corrupt fork point file is unlinked on consume');
 
+  // Separate cwd values isolate staged fork points for the same sourceSessionId.
+  assert.equal(writePendingForkPoint(stateDir, 'src-session', 'step-a', '/env/a'), true);
+  assert.equal(writePendingForkPoint(stateDir, 'src-session', 'step-b', '/env/b'), true);
+  assert.deepEqual(consumePendingForkPoint(stateDir, 'src-session', '/env/a'), { kind: 'point', messageId: 'step-a' });
+  assert.deepEqual(consumePendingForkPoint(stateDir, 'src-session', '/env/b'), { kind: 'point', messageId: 'step-b' });
+
   if (process.platform !== 'win32') {
     const target = join(stateDir, 'target.json');
     writeFileSync(target, JSON.stringify({ version: 1, messageId: 'step-1' }));
-    const link = join(pendingDir, 'fork-symlink-session.json');
+    const link = join(pendingDir, 'fork-symlink-session-default.json');
     symlinkSync(target, link);
     assert.deepEqual(consumePendingForkPoint(stateDir, 'symlink-session'), { kind: 'corrupt' });
   }
@@ -299,9 +305,12 @@ test('real host bridge advertises fork: "checkpoint", emits per-turn providerChe
       const forksAfterWarm = readRecords().filter(r => r.method === 'session/fork');
       assert.equal(forksAfterWarm.length, 1);
       assert.equal(forksAfterWarm[0].forkPoint, 'step-2');
-      assert.equal(
-        existsSync(join(stateDir, 'acp-proxy', 'instructions', 'pending', `fork-${sourceProviderThreadId}.json`)),
-        false,
+      const pendingFilesAfterWarm = existsSync(join(stateDir, 'acp-proxy', 'instructions', 'pending'))
+        ? readdirSync(join(stateDir, 'acp-proxy', 'instructions', 'pending')).filter(name => name.startsWith(`fork-${sourceProviderThreadId}-`))
+        : [];
+      assert.deepEqual(
+        pendingFilesAfterWarm,
+        [],
         'staged fork point file must be cleaned up after warm fork',
       );
 
@@ -359,7 +368,7 @@ test('real host bridge advertises fork: "checkpoint", emits per-turn providerChe
 
       // 7. A stale pending fork file on disk is cleared before a tip fork so it cannot hijack the tip fork.
       const instructionsStateDir = join(stateDir, 'acp-proxy', 'instructions');
-      assert.equal(writePendingForkPoint(instructionsStateDir, sourceProviderThreadId, 'step-stale'), true);
+      assert.equal(writePendingForkPoint(instructionsStateDir, sourceProviderThreadId, 'step-stale', root), true);
       const tipAfterStale = await call('thread/fork', {
         ...sessionParams(root, 'thr-tip-after-stale'),
         sourceProviderThreadId,
@@ -368,13 +377,21 @@ test('real host bridge advertises fork: "checkpoint", emits per-turn providerChe
       const tipRecord = readRecords().filter(r => r.method === 'session/fork').at(-1);
       assert.equal(tipRecord?.forkPoint, null, 'tip fork must clear stale pending fork point before running');
 
-      // 8. Whitespace-only sourceProviderCheckpointId fails with -32602.
+      // 8. Whitespace-only sourceProviderCheckpointId fails locally with -32602 AND releases the fork slot for a follow-up fork.
       const blankCp = await call('thread/fork', {
         ...sessionParams(root, 'thr-blank-cp'),
         sourceProviderThreadId,
         sourceProviderCheckpointId: '   ',
       });
       assert.equal(blankCp.error?.code, -32602);
+
+      const afterLocalReject = await call('thread/fork', {
+        ...sessionParams(root, 'thr-after-local-reject'),
+        sourceProviderThreadId,
+        sourceProviderCheckpointId: 'step-2',
+      });
+      assert.ok(afterLocalReject.result?.providerThreadId, `fork after local -32602 rejection must not deadlock: ${JSON.stringify(afterLocalReject)}`);
+      assert.equal(readRecords().filter(r => r.method === 'session/fork').at(-1)?.forkPoint, 'step-2');
     },
   );
 });
@@ -530,7 +547,8 @@ test('real host bridge preserves checkpoints across auto-compaction and never le
         'failed API-error turn must not attach the error notice messageId as a checkpoint',
       );
 
-      // 4. Turn that streams a thought then settles via provider.error MUST NOT leak onto a later idle thread/stop.
+      // 4. Turn that streams a thought then settles via provider.error MUST clear its pending checkpoint
+      // so even an interrupt thread/stop right afterward cannot leak the failed turn's messageId.
       const beforeErr = messages.length;
       const tErr = await call('turn/start', {
         ...srcParams,
@@ -547,17 +565,92 @@ test('real host bridge preserves checkpoints across auto-compaction and never le
       const stopped = await call('thread/stop', {
         threadId: 'thr-edge',
         providerThreadId: sourceProviderThreadId,
-        intent: 'release',
-        activeTurnId: null,
+        intent: 'interrupt',
+        activeTurnId: 'turn-err',
       });
       assert.equal(stopped.result?.ok, true);
       assert.equal(
         stopped.result?.providerCheckpointId,
         undefined,
-        'idle release thread/stop after provider.error must not leak a stale providerCheckpointId',
+        'interrupt thread/stop after provider.error must not leak a stale providerCheckpointId',
       );
     },
   );
+});
+
+test('real host bridge isolates concurrent forks across two bridge processes sharing stateDir and fails closed if a staged checkpoint goes unconsumed', posix, async t => {
+  // Part A: Two independent bridge processes sharing one bridge-data stateDir fork the same
+  // sourceProviderThreadId into two different environment directories (cwdA vs cwdB) concurrently:
+  // neither fork can steal or clear the other's staged checkpoint file.
+  {
+    const { root, env } = setupFakeAgy(t, checkpointAgent);
+    const cwdA = join(root, 'env-a');
+    const cwdB = join(root, 'env-b');
+    mkdirSync(cwdA, { recursive: true });
+    mkdirSync(cwdB, { recursive: true });
+    const recordFile = join(root, 'two-bridge-record.jsonl');
+    const readForks = () =>
+      existsSync(recordFile)
+        ? readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(r => r.method === 'session/fork')
+        : [];
+    const sharedEnv = { ...env, FAKE_AGY_VERSION: '1.6.7', FAKE_FORK_RECORD_FILE: recordFile, FAKE_FORK_DELAY_MS: '80' };
+    const sourceProviderThreadId = '11111111-1111-4111-8111-111111111111';
+
+    await withHost(sharedEnv, async hostA => {
+      await withHost(sharedEnv, async hostB => {
+        const [tipRes, cpRes] = await Promise.all([
+          hostA.call('thread/fork', { ...sessionParams(cwdA, 'thr-env-a-tip'), sourceProviderThreadId }),
+          hostB.call('thread/fork', {
+            ...sessionParams(cwdB, 'thr-env-b-cp'),
+            sourceProviderThreadId,
+            sourceProviderCheckpointId: 'step-2',
+          }),
+        ]);
+        assert.ok(tipRes.result?.providerThreadId, JSON.stringify(tipRes));
+        assert.ok(cpRes.result?.providerThreadId, JSON.stringify(cpRes));
+      });
+    });
+
+    const forks = readForks();
+    assert.equal(forks.length, 2);
+    const forkA = forks.find(f => f.params?.cwd === cwdA);
+    const forkB = forks.find(f => f.params?.cwd === cwdB);
+    assert.equal(forkA?.forkPoint, null, 'env-a tip fork must not be truncated by env-b checkpoint');
+    assert.equal(forkB?.forkPoint, 'step-2', 'env-b checkpoint fork must not be cleared by env-a tip fork');
+  }
+
+  // Part B: If a live unproxied source session is discarded from host tracking (thread/discard leaves
+  // the SDK session alive), a subsequent checkpoint fork sees the unconsumed staged file on reply
+  // and fails closed with -32003 instead of accepting a silent tip fork.
+  {
+    const { root, env } = setupFakeAgy(t, checkpointAgent);
+    await withHost(
+      { ...env, FAKE_AGY_VERSION: '1.6.7' },
+      async ({ call }) => {
+        const unproxiedStart = sessionParams(root, 'thr-discard-src');
+        unproxiedStart.options.envVars = { BB_AGY_ACP_PROXY: '0' };
+        const started = await call('thread/start', unproxiedStart);
+        assert.ok(started.result?.providerThreadId, JSON.stringify(started));
+
+        const discarded = await call('thread/discard', {
+          threadId: 'thr-discard-src',
+          providerThreadId: started.result.providerThreadId,
+        });
+        assert.equal(discarded.result?.ok, true);
+
+        const rejected = await call('thread/fork', {
+          ...sessionParams(root, 'thr-after-discard-cp'),
+          sourceProviderThreadId: started.result.providerThreadId,
+          sourceProviderCheckpointId: 'step-1',
+        });
+        assert.equal(
+          rejected.error?.code,
+          FORK_CHECKPOINT_UNSUPPORTED_CODE,
+          `unconsumed staged checkpoint after thread/discard must fail closed with -32003: ${JSON.stringify(rejected)}`,
+        );
+      },
+    );
+  }
 });
 
 test('createCheckpointForkController attaches stop checkpoints only on interrupt, skips manual compaction, and rejects non-string checkpoints', t => {

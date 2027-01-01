@@ -45,9 +45,10 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    npm run build
    npm run check:release
    npm run smoke -- --modes --usage --projects
+   npm run smoke -- --fork
    git diff --check
    ```
-   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host. The `--projects` check, verified on `agy 1.6.2+` and `1.6.4`, runs real `agy` through the ACP proxy with a temporary profile and a local model, confirms no project file is created when none exists, and fails when `agy` stops applying the `deny` rule of a matching Antigravity project.
+   The live `--usage` check parses `agy --version`, validates the quota response with the SDK schema, and requires an `ok` result with at least one window. It uses the signed-in profile on the agent host. The `--projects` check, verified on `agy 1.6.2+` and `1.6.4`, runs real `agy` through the ACP proxy with a temporary profile and a local model, confirms no project file is created when none exists, and fails when `agy` stops applying the `deny` rule of a matching Antigravity project. The opt-in `--fork` check runs two turns on a live `agy` session, forks at Turn 1's `messageId` via `_meta.jetbrains.air.fork`, and verifies the forked session remembers Turn 1 while excluding Turn 2.
 3. **Install locally into BB and verify live surfaces:**
    ```sh
    bb plugin install --yes .
