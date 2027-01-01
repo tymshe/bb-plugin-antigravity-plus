@@ -343,7 +343,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     if (process.env.AGY_TEST_ZOMBIE_FRONT || process.env.AGY_TEST_ZOMBIE_CONFIG_CRASH === '1') {
       const crashSpawns = (process.env.AGY_TEST_ZOMBIE_FRONT ?? '').split(',').map(s => s.trim()).filter(Boolean);
+      const bareNotFoundSpawns = (process.env.AGY_TEST_ZOMBIE_NOT_FOUND_SPAWNS ?? '').split(',').map(s => s.trim()).filter(Boolean);
       if (frontSessionEvicted) {
+        send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: `Session not found: ${sessionId}` } });
+        return;
+      }
+      if (bareNotFoundSpawns.includes(String(spawnCount))) {
+        frontSessionEvicted = true;
         send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: `Session not found: ${sessionId}` } });
         return;
       }

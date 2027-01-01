@@ -94,7 +94,7 @@ import {
   readAgyBinaryStamp,
 } from "./auth-state.ts";
 import { readNewSwarmBoardMessages, readSwarmWorkerConversationIds } from "./swarm-board.ts";
-import { isWorkerExitedErrorMessage, type QuotaTurnOutcome } from "./quota-limit.ts";
+import { isLostSessionErrorMessage, type QuotaTurnOutcome } from "./quota-limit.ts";
 import {
   extractMessageSummaryLine,
   isBlockedStatusMessage,
@@ -511,7 +511,7 @@ function formatWorkerState(binaryStamp: string | undefined, recoveryEpoch: numbe
   return parts.length > 0 ? parts.join("|") : undefined;
 }
 
-function formatWorkerExitedCandidate(error: unknown): string | null {
+function formatLostSessionCandidate(error: unknown): string | null {
   if (!error || typeof error !== "object") return null;
   const record = error as { message?: unknown; data?: unknown };
   const message = typeof record.message === "string" ? record.message.trim() : "";
@@ -527,13 +527,13 @@ function formatWorkerExitedCandidate(error: unknown): string | null {
   return details !== undefined ? `${message}: ${details}` : message;
 }
 
-function isWorkerExitedError(error: unknown): boolean {
-  const formatted = formatWorkerExitedCandidate(error);
-  return formatted !== null && isWorkerExitedErrorMessage(formatted);
+function isLostSessionAgentError(error: unknown): boolean {
+  const formatted = formatLostSessionCandidate(error);
+  return formatted !== null && isLostSessionErrorMessage(formatted);
 }
 
-function normalizeWorkerExitedError(error: Json): Json {
-  if (error.code === ACP_RESOURCE_NOT_FOUND_CODE || !isWorkerExitedError(error)) return error;
+function normalizeLostSessionError(error: Json): Json {
+  if (error.code === ACP_RESOURCE_NOT_FOUND_CODE || !isLostSessionAgentError(error)) return error;
   return { ...error, code: ACP_RESOURCE_NOT_FOUND_CODE };
 }
 
@@ -541,8 +541,10 @@ function applyTurnOutcome(state: LiveThreadState, outcome: QuotaTurnOutcome): vo
   if (outcome === "healthy") {
     state.recoveryState = "idle";
     state.sessionLost = false;
+    state.restoreRequired = false;
   } else if (outcome === "session-lost") {
     state.sessionLost = true;
+    if (state.proxied) state.restoreRequired = true;
   } else if (state.recoveryState === "idle") {
     state.recoveryState = "pending-rebuild";
   }
@@ -870,9 +872,8 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           live.binaryStamp !== undefined &&
           observedBinaryStamp !== undefined &&
           observedBinaryStamp !== live.binaryStamp;
-        const sessionLostRecovery = live.sessionLost && live.proxied;
         const executorRecoveryRequested = canApplyHostState && live.recoveryState === "pending-rebuild";
-        const recoveryRequested = executorRecoveryRequested || (canApplyHostState && sessionLostRecovery);
+        const recoveryRequested = executorRecoveryRequested || (canApplyHostState && live.sessionLost && live.proxied);
         const nextBinaryStamp = authChanged || binaryChanged ? (observedBinaryStamp ?? live.binaryStamp) : live.binaryStamp;
         const nextRecoveryEpoch = recoveryRequested ? live.recoveryEpoch + 1 : live.recoveryEpoch;
         const nextWorkerState = formatWorkerState(nextBinaryStamp, nextRecoveryEpoch);
@@ -914,7 +915,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 
         const nextCompactOverride = bridgeReconcilesEnv ? observedCompactOverride : live.compactOverride;
 
-        if (authChanged || live.restoreRequired || sessionLostRecovery) {
+        if (authChanged || live.restoreRequired) {
           if (!live.proxied) {
             return reqId !== undefined
               ? {
@@ -1475,7 +1476,7 @@ export class AgyAcpProxy {
     }
     this.refuseQueuedSteers(turn);
     if (message.error) {
-      if (turn.cancelledFallbackResponse && !isWorkerExitedError(message.error)) {
+      if (turn.cancelledFallbackResponse && !isLostSessionAgentError(message.error)) {
         const fallback = turn.cancelledFallbackResponse;
         // `turn.accumulatedUsage` already includes `fallback.result.usage` from when the cancelled prompt settled.
         const result = turn.accumulatedUsage !== undefined ? { ...fallback.result, usage: turn.accumulatedUsage } : fallback.result;
@@ -1503,7 +1504,7 @@ export class AgyAcpProxy {
         }));
         return;
       }
-      const normalizedError = normalizeWorkerExitedError(message.error);
+      const normalizedError = normalizeLostSessionError(message.error);
       this.options.toClient(JSON.stringify({ ...message, id: turn.clientPromptId, error: normalizedError }));
       return;
     }
@@ -1702,7 +1703,7 @@ export class AgyAcpProxy {
         }
       }
       if (message.error && !wasRestore && !wasInitialize && !context) {
-        const normalizedError = normalizeWorkerExitedError(message.error);
+        const normalizedError = normalizeLostSessionError(message.error);
         if (normalizedError !== message.error) {
           return this.options.toClient(JSON.stringify({ ...message, error: normalizedError }));
         }
@@ -1959,6 +1960,14 @@ export class AgyAcpProxy {
       followUp => {
         this.deniedSessions.delete(sessionId);
         if (followUp.error) {
+          if (isLostSessionAgentError(followUp.error)) {
+            this.options.toClient(JSON.stringify({
+              ...followUp,
+              id: response.id,
+              error: normalizeLostSessionError(followUp.error),
+            }));
+            return;
+          }
           this.options.toClient(JSON.stringify(response));
           return;
         }

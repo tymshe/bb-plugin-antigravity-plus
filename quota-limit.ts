@@ -290,11 +290,7 @@ function firstTrimmedErrorLine(text: string): string | null {
   return lineEnd === -1 ? trimmed : trimmed.slice(0, lineEnd);
 }
 
-/**
- * Matches agy's `--process-per-session` router error when the child worker hosting a live session
- * exits unexpectedly while `acp-front` stays alive and evicts the session from memory.
- */
-export function isWorkerExitedErrorMessage(text: string): boolean {
+function isWorkerExitedErrorMessage(text: string): boolean {
   const firstLine = firstTrimmedErrorLine(text);
   return firstLine !== null && WORKER_EXITED_ERROR_PATTERN.test(firstLine.slice(0, MAX_NOTICE_LENGTH));
 }

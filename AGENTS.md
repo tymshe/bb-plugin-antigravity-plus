@@ -189,11 +189,14 @@ resumes, forks, changes accounts, or shuts down.
   worker-exit (`The ... process serving this session exited unexpectedly`) and
   `Session not found: <id>` errors (excluding foreign-app restore rejections),
   and notifies the coordinator of `"healthy"`, `"executor-error"`, or
-  `"session-lost"` turn outcomes through `host.ts`; `acp-proxy.ts` also
-  normalizes active-session worker-exit JSON-RPC errors (matching BB's
-  `formatAgentError` fields) to `-32002` so BB's ACP bridge marks the zombie
-  `acp-front` for rebuild on `session/prompt`, `/compact`, and session-option
-  paths even when `envVars` are omitted.
+  `"session-lost"` turn outcomes through `host.ts` (arming the shared
+  `restoreRequired` obligation across `turn/start`, direct `thread/resume`, and
+  `thread/stop -> thread/resume`); `acp-proxy.ts` also normalizes active-session
+  loss JSON-RPC errors (both worker-exit and bare `Session not found: <id>`,
+  matching BB's `formatAgentError` fields and forwarding crashes during
+  permission-denial follow-ups and steer cancellations) to `-32002` so BB's ACP
+  bridge marks the zombie `acp-front` for rebuild on `session/prompt`,
+  `/compact`, and session-option paths even when `envVars` are omitted.
 - `agy-projects.ts` owns everything that depends on how `agy` stores projects: the
   files in `<geminiDir>/config/projects` and the project field of
   `trajectory_metadata_blob`. `acp-proxy.ts` uses it only through `AgyProjects`.
