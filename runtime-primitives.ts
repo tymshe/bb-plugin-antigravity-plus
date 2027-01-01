@@ -20,6 +20,12 @@ export function defaultPluginDataDir(): string {
     join(homedir(), ".bb", "plugin-data", "bb-plugin-antigravity-plus");
 }
 
+const PROXY_STATE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function isSafeProxyStateId(value: unknown): value is string {
+  return typeof value === "string" && PROXY_STATE_ID_PATTERN.test(value);
+}
+
 export function atomicWriteFile(
   filePath: string,
   data: string | Uint8Array,

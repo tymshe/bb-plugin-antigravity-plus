@@ -582,6 +582,7 @@ for (const typedMod of [
   "agy-projects.ts",
   "auth-state.ts",
   "auth-reload.ts",
+  "checkpoint-fork.ts",
   "dialect.ts",
   "builtin-provider.ts",
   "auto-compaction.ts",

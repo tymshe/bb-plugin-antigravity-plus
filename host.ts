@@ -18,14 +18,11 @@ import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravit
 import {
   AGY_ACP_PROXY_FLAG,
   AGY_ACP_PROXY_SWITCH_ENV,
-  clearPendingForkPoint,
   createSessionInstructionsCoordinator,
-  FORK_CHECKPOINT_UNSUPPORTED_CODE,
   isAgyAcpProxyActiveForRequest,
-  isSafeProxyStateId,
   runAgyAcpProxy,
-  writePendingForkPoint,
 } from "./acp-proxy.ts";
+import { createCheckpointForkController } from "./checkpoint-fork.ts";
 import { resolveAgyAppDataDir, resolveAgyProfile } from "./agy-fork.ts";
 import { resolveAgyPluginSkillRoots } from "./agy-plugins.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
@@ -39,28 +36,6 @@ const LOCAL_IMAGE_INPUT_METHODS = new Set(["thread/start", "turn/start", "turn/s
 const ACP_DEFAULT_MODEL_ID = "acp-default";
 const MODEL_LIST_FALLBACK_ERROR =
   "Antigravity model discovery returned no concrete models; keeping the cached model catalog.";
-const INVALID_PARAMS_ERROR_CODE = -32602;
-const CHECKPOINT_UPDATE_KINDS = new Set(["agent_message_chunk", "agent_thought_chunk"]);
-const CHECKPOINT_FORK_PROXY_UNAVAILABLE =
-  "Checkpoint forking requires the Antigravity ACP proxy and a writable plugin state directory. Unset BB_AGY_ACP_PROXY=0 and retry.";
-const CHECKPOINT_FORK_LIVE_UNPROXIED_SOURCE =
-  "Cannot fork at a checkpoint while the source session is running without the ACP proxy wrapper. Stop the source thread (`bb thread stop`) with the ACP proxy enabled, then retry.";
-
-/** Extracts `agy`'s step-keyed `messageId` from a raw ACP chunk embedded on a bridge delta. */
-export function extractTurnCheckpointMessageId(delta: unknown): string | undefined {
-  if (!delta || typeof delta !== "object" || Array.isArray(delta)) return undefined;
-  const record = delta as Record<string, any>;
-  const rawUpdate =
-    record.noTurnFallback?.raw?.params?.update ??
-    (record.kind === "unhandled" ? record.raw?.params?.update : undefined);
-  if (!rawUpdate || typeof rawUpdate !== "object" || Array.isArray(rawUpdate)) return undefined;
-  if (typeof rawUpdate.sessionUpdate !== "string" || !CHECKPOINT_UPDATE_KINDS.has(rawUpdate.sessionUpdate)) {
-    return undefined;
-  }
-  if (typeof rawUpdate.messageId !== "string") return undefined;
-  const trimmed = rawUpdate.messageId.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
 
 function hasConcreteModel(entries: unknown): boolean {
   if (!Array.isArray(entries)) return false;
@@ -567,78 +542,13 @@ const pendingPolicyRequestsByThread = new Map<string, PendingPolicyRequest[]>();
 const pendingPolicyThreadByRequestId = new BoundedMap<string | number, string>(MAX_PENDING_POLICY_COMMITS);
 const pendingThreadTeardowns = new BoundedMap<string | number, PendingThreadTeardown>(MAX_PENDING_POLICY_COMMITS);
 const pendingModelListRequestIds = new BoundedSet<string | number>(MAX_PENDING_POLICY_COMMITS);
-const pendingInitializeRequestIds = new BoundedSet<string | number>(MAX_PENDING_POLICY_COMMITS);
-const turnCheckpointByThread = new Map<string, string>();
-const liveProviderThreadByThreadId = new Map<string, string>();
-
-interface ActiveForkSlot {
-  readonly requestId: string | number;
-  readonly sourceProviderThreadId: string;
-  readonly stateDir: string | undefined;
-}
-const activeForkBySource = new Map<string, ActiveForkSlot>();
-const activeForkSourceByRequestId = new Map<string | number, string>();
-const queuedForkLinesBySource = new Map<string, string[]>();
-
-function isLiveSourceSessionUnproxied(sourceProviderThreadId: string): boolean {
-  const coordinator = sessionInstructions;
-  if (!coordinator) return false;
-  for (const [ownerThreadId, providerThreadId] of liveProviderThreadByThreadId) {
-    if (providerThreadId === sourceProviderThreadId && coordinator.isThreadProxied(ownerThreadId) === false) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function releaseForkSlotByRequestId(requestId: string | number): void {
-  const sourceProviderThreadId = activeForkSourceByRequestId.get(requestId);
-  if (sourceProviderThreadId === undefined) return;
-  activeForkSourceByRequestId.delete(requestId);
-  const active = activeForkBySource.get(sourceProviderThreadId);
-  if (active?.requestId === requestId) {
-    activeForkBySource.delete(sourceProviderThreadId);
-    clearPendingForkPoint(active.stateDir, sourceProviderThreadId);
-  }
-  const queued = queuedForkLinesBySource.get(sourceProviderThreadId);
-  if (!queued || queued.length === 0) return;
-  const nextLine = queued.shift()!;
-  if (queued.length === 0) queuedForkLinesBySource.delete(sourceProviderThreadId);
-  queueMicrotask(() => experimental_providerBridge.handleLine(nextLine));
-}
-
-function applyTurnCheckpoints(threadId: string, deltas: readonly Record<string, any>[]): boolean {
-  let modified = false;
-  const hasCompaction = deltas.some(
-    delta => delta?.kind === "context.compacted" || delta?.item?.type === "compaction",
-  );
-  for (const delta of deltas) {
-    if (!delta || typeof delta !== "object") continue;
-    const kind = delta.kind;
-    if (kind === "turn.open" || kind === "session.reset" || kind === "session.ended") {
-      turnCheckpointByThread.delete(threadId);
-      continue;
-    }
-    if (kind === "thread.identity" && typeof delta.providerThreadId === "string" && delta.providerThreadId.length > 0) {
-      liveProviderThreadByThreadId.set(threadId, delta.providerThreadId);
-      continue;
-    }
-    const messageId = extractTurnCheckpointMessageId(delta);
-    if (messageId !== undefined) {
-      turnCheckpointByThread.set(threadId, messageId);
-      continue;
-    }
-    if (kind === "turn.boundary") {
-      const checkpointId = turnCheckpointByThread.get(threadId);
-      turnCheckpointByThread.delete(threadId);
-      if (!hasCompaction && checkpointId !== undefined && delta.providerCheckpointId === undefined) {
-        delta.providerCheckpointId = checkpointId;
-        modified = true;
-      }
-    }
-  }
-  return modified;
-}
+const checkpointFork = createCheckpointForkController({
+  getStateDir: () => proxyStateDir,
+  isThreadProxied: threadId => sessionInstructions?.isThreadProxied(threadId),
+  isProxyActiveForRequest: isAgyAcpProxyActiveForRequest,
+  replayQueuedLine: queuedLine => experimental_providerBridge.handleLine(queuedLine),
+  isGlobalProxyDisabled: () => process.env[AGY_ACP_PROXY_SWITCH_ENV] === "0",
+});
 
 function commitThreadTeardown({ method, threadId, request }: PendingThreadTeardown): string[] {
   getProfileBindings().handleRequest(request);
@@ -733,16 +643,15 @@ function processBridgeOutputLine(line: string): string[] {
     openingIdentityThreads.add(message.params.threadId);
     // A new worker just opened; drop stale native Auto capability before its snapshot arrives.
     nativeAutoOffered.delete(message.params.threadId);
-    if (typeof message.params.providerThreadId === "string" && message.params.providerThreadId.length > 0) {
-      liveProviderThreadByThreadId.set(message.params.threadId, message.params.providerThreadId);
+    if (typeof message.params.providerThreadId === "string") {
+      checkpointFork.noteIdentity(message.params.threadId, message.params.providerThreadId);
     }
   } else if (
     message?.method === "session/replaced" &&
     typeof message.params?.threadId === "string" &&
-    typeof message.params?.providerThreadId === "string" &&
-    message.params.providerThreadId.length > 0
+    typeof message.params?.providerThreadId === "string"
   ) {
-    liveProviderThreadByThreadId.set(message.params.threadId, message.params.providerThreadId);
+    checkpointFork.noteIdentity(message.params.threadId, message.params.providerThreadId);
   }
   if (interceptApprovalMessage(message)) return [];
   // Run profileBindings before settling policy commits and sessionInstructions so a reply
@@ -772,17 +681,17 @@ function processBridgeOutputLine(line: string): string[] {
     } else {
       commitPendingPolicyRequest(message.id);
     }
-    releaseForkSlotByRequestId(message.id);
+    checkpointFork.releaseForkSlot(message.id);
     const pendingTeardown = pendingThreadTeardowns.get(message.id);
     if (pendingTeardown) {
       pendingThreadTeardowns.delete(message.id);
       if (!message.error) {
-        if (pendingTeardown.method === "thread/stop" && message.result && typeof message.result === "object") {
-          const pendingCheckpoint = turnCheckpointByThread.get(pendingTeardown.threadId);
-          if (pendingCheckpoint !== undefined && message.result.providerCheckpointId === undefined) {
-            message.result.providerCheckpointId = pendingCheckpoint;
-            stopCheckpointChanged = true;
-          }
+        if (pendingTeardown.method === "thread/stop") {
+          stopCheckpointChanged = checkpointFork.attachStopCheckpoint(
+            pendingTeardown.threadId,
+            pendingTeardown.request,
+            message.result,
+          );
         }
         teardownDeltaLines = commitThreadTeardown(pendingTeardown);
       }
@@ -792,17 +701,7 @@ function processBridgeOutputLine(line: string): string[] {
       message.error = { code: -32000, message: MODEL_LIST_FALLBACK_ERROR };
       modelListChanged = true;
     }
-    if (
-      pendingInitializeRequestIds.delete(message.id) &&
-      !message.error &&
-      process.env[AGY_ACP_PROXY_SWITCH_ENV] !== "0" &&
-      message.result?.capabilities &&
-      typeof message.result.capabilities === "object" &&
-      message.result.capabilities.fork === "tip"
-    ) {
-      message.result.capabilities.fork = "checkpoint";
-      initializeChanged = true;
-    }
+    initializeChanged = checkpointFork.rewriteInitializeResponse(message);
   }
   getSessionInstructions().processStdoutMessage(message);
   if (failedTurnStartThreadId !== undefined) {
@@ -814,6 +713,7 @@ function processBridgeOutputLine(line: string): string[] {
   recordSandboxEscapeDeltas(message);
   let tasksChanged = false;
   let streamChanged = false;
+  let checkpointChanged = false;
   const params = message?.params;
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
     tasksChanged = getBackgroundTaskTracker().processStdoutMessage(message);
@@ -821,13 +721,14 @@ function processBridgeOutputLine(line: string): string[] {
     const quotaChecked = getQuotaLimits().processDeltas(params.threadId, ordered);
     streamChanged = quotaChecked !== params.deltas;
     if (streamChanged) params.deltas = quotaChecked;
+    // Run after quotaLimits (so rewritten failures omit checkpoints) and before autoCompactionTracker
+    // (so synthetic mid-turn auto-compaction items never drop a real turn's checkpoint).
+    checkpointChanged = checkpointFork.processThreadDeltas(params.threadId, params.deltas);
   }
   // Run after quotaLimits so synthetic auto-compaction items never clear a buffered
   // quota notice, and so quota exhaustion during manual /compact closes as failed.
   const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
-  let checkpointChanged = false;
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
-    checkpointChanged = applyTurnCheckpoints(params.threadId, params.deltas);
     // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker,
     // keyed per thread so interleaved messages from other threads cannot clobber the opening marker.
     const wasOpeningIdentity = openingIdentityThreads.delete(params.threadId);
@@ -884,7 +785,7 @@ interface ThreadLifecycle {
 const hostThreadCollections = [
   commandDescriptionsThreads,
   sandboxEscapeByThread, threadCwds, openAssistantStreams, nativeAutoOffered, nativeAutoWarned,
-  openingIdentityThreads, turnCheckpointByThread, liveProviderThreadByThreadId,
+  openingIdentityThreads,
 ];
 function clearHostThread(threadId: string): void {
   for (const collection of hostThreadCollections) collection.delete(threadId);
@@ -900,13 +801,6 @@ const hostThreadState: ThreadLifecycle = {
     pendingPolicyThreadByRequestId.clear();
     pendingThreadTeardowns.clear();
     pendingModelListRequestIds.clear();
-    pendingInitializeRequestIds.clear();
-    for (const active of activeForkBySource.values()) {
-      clearPendingForkPoint(active.stateDir, active.sourceProviderThreadId);
-    }
-    activeForkBySource.clear();
-    activeForkSourceByRequestId.clear();
-    queuedForkLinesBySource.clear();
     unscopedSandboxEscapeIds.clear();
   },
 };
@@ -914,6 +808,7 @@ const hostThreadState: ThreadLifecycle = {
 function threadLifecycles(): readonly (ThreadLifecycle | null | undefined)[] {
   return [
     hostThreadState,
+    checkpointFork,
     subagentController,
     profileBindings,
     sessionInstructions && {
@@ -1070,19 +965,11 @@ export const experimental_providerBridge = {
     const emptyImageError = findEmptyLocalImageError(parsed);
     if (emptyImageError) return writeRequestError(emptyImageError);
 
-    const request = parsed as {
-      id?: unknown;
-      method?: unknown;
-      params?: { threadId?: unknown; sourceProviderThreadId?: unknown; sourceProviderCheckpointId?: unknown };
-    } | null;
+    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
     const method = typeof request?.method === "string" ? request.method : undefined;
     const id = request?.id;
     const hasRequestId = typeof id === "string" || typeof id === "number";
     const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
-    const sourceProviderThreadId =
-      typeof request?.params?.sourceProviderThreadId === "string" && request.params.sourceProviderThreadId.length > 0
-        ? request.params.sourceProviderThreadId
-        : undefined;
     // Defer destructive request-form thread/stop and thread/discard teardown until the SDK accepts it;
     // notification-form messages (no id) never receive a reply and release immediately.
     if ((method === "thread/stop" || method === "thread/discard") && threadId !== undefined) {
@@ -1105,27 +992,9 @@ export const experimental_providerBridge = {
       return;
     }
 
-    // Serialize concurrent thread/fork calls targeting the same source session so a staged checkpoint
-    // fork point can never race with or be consumed by another fork of the same source session.
-    let forkSlotClaimed = false;
-    if (method === "thread/fork" && sourceProviderThreadId !== undefined && hasRequestId) {
-      if (activeForkBySource.has(sourceProviderThreadId)) {
-        let queued = queuedForkLinesBySource.get(sourceProviderThreadId);
-        if (!queued) {
-          queued = [];
-          queuedForkLinesBySource.set(sourceProviderThreadId, queued);
-        }
-        queued.push(line);
-        return;
-      }
-      activeForkBySource.set(sourceProviderThreadId, {
-        requestId: id,
-        sourceProviderThreadId,
-        stateDir: proxyStateDir,
-      });
-      activeForkSourceByRequestId.set(id, sourceProviderThreadId);
-      forkSlotClaimed = true;
-    }
+    const forkClaim = checkpointFork.claimOrQueueFork(line, parsed);
+    if (forkClaim.kind === "queued") return;
+    const forkSlotClaimed = forkClaim.slotClaimed;
 
     let forwardedToSdk = false;
     try {
@@ -1160,45 +1029,16 @@ export const experimental_providerBridge = {
           coordinator.rollbackPending(sessionError.id, proxyStateDir);
           return writeRequestError(sessionError);
         }
-        if (method === "thread/fork" && enriched && typeof enriched === "object" && !Array.isArray(enriched)) {
-          const forkRecord = enriched as Record<string, any>;
-          const forkParams = forkRecord.params && typeof forkRecord.params === "object" && !Array.isArray(forkRecord.params)
-            ? (forkRecord.params as Record<string, any>)
-            : null;
-          const rawCheckpointId = forkParams?.sourceProviderCheckpointId;
-          if (rawCheckpointId === undefined) {
-            if (sourceProviderThreadId !== undefined) clearPendingForkPoint(proxyStateDir, sourceProviderThreadId);
-          } else if (typeof rawCheckpointId === "string") {
-            const checkpointId = rawCheckpointId.trim();
-            const rollbackFork = (code: number, message: string) => {
-              if (hasRequestId) {
-                profile.rollbackPending(id);
-                coordinator.rollbackPending(id, proxyStateDir);
-                writeRequestError({ id, code, message });
-              }
-            };
-            if (checkpointId.length === 0) {
-              return rollbackFork(
-                INVALID_PARAMS_ERROR_CODE,
-                'Invalid params for "thread/fork": sourceProviderCheckpointId must be a non-empty string',
-              );
-            }
-            if (sourceProviderThreadId !== undefined && isLiveSourceSessionUnproxied(sourceProviderThreadId)) {
-              return rollbackFork(FORK_CHECKPOINT_UNSUPPORTED_CODE, CHECKPOINT_FORK_LIVE_UNPROXIED_SOURCE);
-            }
-            if (
-              !isAgyAcpProxyActiveForRequest(enriched) ||
-              !proxyStateDir ||
-              sourceProviderThreadId === undefined ||
-              !isSafeProxyStateId(sourceProviderThreadId) ||
-              !writePendingForkPoint(proxyStateDir, sourceProviderThreadId, checkpointId)
-            ) {
-              return rollbackFork(FORK_CHECKPOINT_UNSUPPORTED_CODE, CHECKPOINT_FORK_PROXY_UNAVAILABLE);
-            }
-            const { sourceProviderCheckpointId: _stripped, ...restParams } = forkParams!;
-            enriched = { ...forkRecord, params: restParams };
+        const preparedFork = checkpointFork.prepareForkRequest(enriched);
+        if (preparedFork.kind === "error") {
+          if (preparedFork.id !== undefined) {
+            profile.rollbackPending(preparedFork.id);
+            coordinator.rollbackPending(preparedFork.id, proxyStateDir);
+            writeRequestError({ id: preparedFork.id, code: preparedFork.code, message: preparedFork.message });
           }
+          return;
         }
+        enriched = preparedFork.enriched;
         const metadataInput = extractHostThreadMetadataInput(defaults.parsed);
         if (threadId !== undefined && isPolicyCommitMethod(method)) {
           if (hasRequestId) {
@@ -1233,7 +1073,7 @@ export const experimental_providerBridge = {
           trackedModelList = true;
         }
         if (method === "initialize" && hasRequestId) {
-          pendingInitializeRequestIds.add(id);
+          checkpointFork.trackInitializeRequest(id);
           trackedInitialize = true;
         }
         experimental_acpProviderBridge.handleLine(outboundLine);
@@ -1241,7 +1081,7 @@ export const experimental_providerBridge = {
       } catch (error) {
         if (stagedPendingPolicy && hasRequestId) discardPendingPolicyRequest(id);
         if (trackedModelList && hasRequestId) pendingModelListRequestIds.delete(id);
-        if (trackedInitialize && hasRequestId) pendingInitializeRequestIds.delete(id);
+        if (trackedInitialize && hasRequestId) checkpointFork.untrackInitializeRequest(id);
         if (!hasRequestId) throw error;
         profile.rollbackPending(id);
         sessionInstructions?.rollbackPending(id, proxyStateDir);
@@ -1249,7 +1089,7 @@ export const experimental_providerBridge = {
       }
     } finally {
       if (forkSlotClaimed && !forwardedToSdk && hasRequestId) {
-        releaseForkSlotByRequestId(id);
+        checkpointFork.releaseForkSlot(id);
       }
     }
   },

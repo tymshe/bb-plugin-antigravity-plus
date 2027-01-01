@@ -6,14 +6,17 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AgyAcpProxy,
+  createInstructionStore,
+} from '../acp-proxy.ts';
+import {
   clearPendingForkPoint,
   consumePendingForkPoint,
-  createInstructionStore,
+  createCheckpointForkController,
+  extractTurnCheckpointMessageId,
   FORK_CHECKPOINT_UNSUPPORTED_CODE,
   withForkPoint,
   writePendingForkPoint,
-} from '../acp-proxy.ts';
-import { extractTurnCheckpointMessageId } from '../host.ts';
+} from '../checkpoint-fork.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
 const checkpointAgent = fileURLToPath(new URL('./fake-acp-checkpoint.mjs', import.meta.url));
@@ -453,4 +456,170 @@ test('real host bridge fails closed on checkpoint fork for agy 1.5.27, BB_AGY_AC
       },
     );
   }
+});
+
+test('real host bridge preserves checkpoints across auto-compaction and never leaks checkpoints on manual /compact, failed turns, or idle thread/stop', posix, async t => {
+  const { root, env } = setupFakeAgy(t, checkpointAgent);
+  await withHost(
+    { ...env, FAKE_AGY_VERSION: '1.6.7' },
+    async ({ call, messages, waitFor }) => {
+      const srcParams = sessionParams(root, 'thr-edge');
+      const started = await call('thread/start', srcParams);
+      const sourceProviderThreadId = started.result?.providerThreadId;
+      assert.ok(sourceProviderThreadId, JSON.stringify(started));
+
+      const boundaries = () =>
+        messages
+          .filter(m => m.method === 'thread/delta' && m.params?.threadId === 'thr-edge')
+          .flatMap(m => m.params.deltas)
+          .filter(d => d.kind === 'turn.boundary');
+
+      // 1. Normal turn with mid-turn auto-compaction MUST preserve providerCheckpointId.
+      const tAuto = await call('turn/start', {
+        ...srcParams,
+        providerThreadId: sourceProviderThreadId,
+        clientRequestId: 'creq_5555555555',
+        input: [{ type: 'text', text: 'turn-auto-compact' }],
+      });
+      assert.ok(tAuto.result, JSON.stringify(tAuto));
+      await waitFor(() => boundaries().length >= 1);
+      assert.equal(boundaries()[0].status, 'completed');
+      assert.equal(
+        boundaries()[0].providerCheckpointId,
+        'step-12',
+        'mid-turn auto-compaction must not strip providerCheckpointId from a completed turn',
+      );
+
+      // 2. Manual /compact that replies as chat (failing compaction) MUST omit providerCheckpointId.
+      const tCompact = await call('turn/start', {
+        ...srcParams,
+        providerThreadId: sourceProviderThreadId,
+        clientRequestId: 'creq_6666666666',
+        input: [{
+          type: 'text',
+          text: '/compact',
+          mentions: [{
+            start: 0,
+            end: 8,
+            resource: { kind: 'command', trigger: '/', name: 'compact', label: 'compact', argumentHint: '', source: 'command', origin: 'builtin' },
+          }],
+        }],
+      });
+      assert.ok(tCompact.result, JSON.stringify(tCompact));
+      await waitFor(() => boundaries().length >= 2);
+      assert.equal(boundaries()[1].status, 'failed');
+      assert.equal(
+        boundaries()[1].providerCheckpointId,
+        undefined,
+        'failed manual /compact must never attach its chat reply messageId as a turn checkpoint',
+      );
+
+      // 3. Quota/API error notice rewritten to failed turn.boundary MUST omit providerCheckpointId.
+      const t404 = await call('turn/start', {
+        ...srcParams,
+        providerThreadId: sourceProviderThreadId,
+        clientRequestId: 'creq_7777777777',
+        input: [{ type: 'text', text: 'turn-api-error-404' }],
+      });
+      assert.ok(t404.result, JSON.stringify(t404));
+      await waitFor(() => boundaries().length >= 3);
+      assert.equal(boundaries()[2].status, 'failed');
+      assert.equal(
+        boundaries()[2].providerCheckpointId,
+        undefined,
+        'failed API-error turn must not attach the error notice messageId as a checkpoint',
+      );
+
+      // 4. Turn that streams a thought then settles via provider.error MUST NOT leak onto a later idle thread/stop.
+      const beforeErr = messages.length;
+      const tErr = await call('turn/start', {
+        ...srcParams,
+        providerThreadId: sourceProviderThreadId,
+        clientRequestId: 'creq_8888888888',
+        input: [{ type: 'text', text: 'turn-provider-error' }],
+      });
+      assert.ok(tErr.result, JSON.stringify(tErr));
+      await waitFor(m =>
+        messages.indexOf(m) >= beforeErr &&
+        m.method === 'thread/delta' &&
+        m.params?.deltas?.some(d => d.kind === 'provider.error' && d.settlesTurn === true),
+      );
+      const stopped = await call('thread/stop', {
+        threadId: 'thr-edge',
+        providerThreadId: sourceProviderThreadId,
+        intent: 'release',
+        activeTurnId: null,
+      });
+      assert.equal(stopped.result?.ok, true);
+      assert.equal(
+        stopped.result?.providerCheckpointId,
+        undefined,
+        'idle release thread/stop after provider.error must not leak a stale providerCheckpointId',
+      );
+    },
+  );
+});
+
+test('createCheckpointForkController attaches stop checkpoints only on interrupt, skips manual compaction, and rejects non-string checkpoints', t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'agy-cp-ctrl-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const replayed = [];
+  const ctrl = createCheckpointForkController({
+    getStateDir: () => stateDir,
+    isThreadProxied: () => true,
+    isProxyActiveForRequest: () => true,
+    replayQueuedLine: raw => replayed.push(raw),
+  });
+
+  // 1. Mid-turn messageId attaches on intent: "interrupt" stop, NOT on intent: "release".
+  ctrl.processThreadDeltas('thr-int', [
+    { kind: 'turn.open' },
+    {
+      kind: 'item.textDelta',
+      noTurnFallback: { raw: { params: { update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-21' } } } },
+    },
+  ]);
+  const releaseResult = { ok: true };
+  assert.equal(
+    ctrl.attachStopCheckpoint('thr-int', { method: 'thread/stop', params: { intent: 'release' } }, releaseResult),
+    false,
+    'release thread/stop must never attach providerCheckpointId',
+  );
+  assert.equal(releaseResult.providerCheckpointId, undefined);
+
+  const interruptResult = { ok: true };
+  assert.equal(
+    ctrl.attachStopCheckpoint('thr-int', { method: 'thread/stop', params: { intent: 'interrupt' } }, interruptResult),
+    true,
+    'interrupt thread/stop must attach unemitted providerCheckpointId',
+  );
+  assert.equal(interruptResult.providerCheckpointId, 'step-21');
+
+  // 2. Manual compaction turn does not attach on interrupt stop or boundary.
+  ctrl.processThreadDeltas('thr-cmp', [
+    { kind: 'turn.open' },
+    { kind: 'item.open', key: { channel: 'compaction' }, item: { type: 'compaction' } },
+    {
+      kind: 'item.textDelta',
+      noTurnFallback: { raw: { params: { update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-99' } } } },
+    },
+  ]);
+  const compactInterrupt = { ok: true };
+  assert.equal(
+    ctrl.attachStopCheckpoint('thr-cmp', { method: 'thread/stop', params: { intent: 'interrupt' } }, compactInterrupt),
+    false,
+  );
+  assert.equal(compactInterrupt.providerCheckpointId, undefined);
+
+  // 3. Non-string sourceProviderCheckpointId rejects with -32602 and clears any stale fork file.
+  assert.equal(writePendingForkPoint(stateDir, 'src-nonstring', 'step-stale'), true);
+  const badRes = ctrl.prepareForkRequest({
+    id: 42,
+    method: 'thread/fork',
+    params: { sourceProviderThreadId: 'src-nonstring', sourceProviderCheckpointId: 123 },
+  });
+  assert.equal(badRes.kind, 'error');
+  assert.equal(badRes.code, -32602);
+  assert.deepEqual(consumePendingForkPoint(stateDir, 'src-nonstring'), { kind: 'none' });
+  assert.deepEqual(replayed, []);
 });

@@ -48,6 +48,7 @@
     "agy-plugins.ts",
     "agy-projects.ts",
     "builtin-provider.ts",
+    "checkpoint-fork.ts",
     "quota-limit.ts",
     "runtime-primitives.ts",
     "dist/*.js",

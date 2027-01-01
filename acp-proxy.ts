@@ -70,7 +70,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { atomicWriteFile, BoundedMap, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { atomicWriteFile, BoundedMap, isSafeProxyStateId, readBoundedRegularFile, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import {
+  consumePendingForkPoint,
+  FORK_CHECKPOINT_UNSUPPORTED_CODE,
+  MIN_AGY_CHECKPOINT_FORK_VERSION,
+  withForkPoint,
+  type PendingForkPointResult,
+} from "./checkpoint-fork.ts";
 import {
   cleanupEphemeralDiscoverySession,
   forkAgyConversation,
@@ -101,8 +108,6 @@ export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
 export const AGY_ACP_PROXY_THREAD_ID_ENV = "BB_AGY_ACP_PROXY_THREAD_ID";
 /** Troubleshooting switch: `0` connects bb to `agy acp` without the proxy's changes. */
 export const AGY_ACP_PROXY_SWITCH_ENV = "BB_AGY_ACP_PROXY";
-/** Matches BB's `BRIDGE_JSON_RPC_ERRORS.FORK_CHECKPOINT_UNSUPPORTED`. */
-export const FORK_CHECKPOINT_UNSUPPORTED_CODE = -32003;
 
 const INSTRUCTIONS_OPEN = "<system_instructions>";
 const INSTRUCTIONS_CLOSE = "</system_instructions>";
@@ -187,13 +192,10 @@ function isExecutorBusyError(record: unknown): boolean {
   }
   return false;
 }
-const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const PENDING_DIR_NAME = "pending";
 const PENDING_MAX_AGE_MS = 60 * 60 * 1000;
 
-export function isSafeProxyStateId(value: unknown): value is string {
-  return typeof value === "string" && SESSION_ID_PATTERN.test(value);
-}
+export { isSafeProxyStateId };
 
 interface ConfiguredSkillRoot {
   path: string;
@@ -283,76 +285,6 @@ const pendingLaunchSchema = z.object({
 type PendingLaunchRecord = Omit<z.infer<typeof pendingLaunchSchema>, "version">;
 
 const MAX_INSTRUCTION_FILE_BYTES = 4 * 1024 * 1024;
-const MAX_FORK_POINT_FILE_BYTES = 16 * 1024;
-const PENDING_FORK_PREFIX = "fork-";
-
-const pendingForkPointSchema = z.object({
-  version: z.literal(1),
-  messageId: z.string().min(1),
-});
-
-export type PendingForkPointResult =
-  | { readonly kind: "none" }
-  | { readonly kind: "point"; readonly messageId: string }
-  | { readonly kind: "corrupt" };
-
-function pendingForkPointFile(stateDir: string | undefined, sourceSessionId: unknown): string | undefined {
-  return stateDir && isSafeProxyStateId(sourceSessionId)
-    ? join(stateDir, PENDING_DIR_NAME, `${PENDING_FORK_PREFIX}${sourceSessionId}.json`)
-    : undefined;
-}
-
-/** Stages a per-turn fork point (`messageId`) for a `session/fork` call targeting `sourceSessionId`. */
-export function writePendingForkPoint(
-  stateDir: string | undefined,
-  sourceSessionId: string,
-  messageId: string,
-): boolean {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
-  const trimmed = messageId.trim();
-  if (!file || !stateDir || trimmed.length === 0) return false;
-  const serialized = `${JSON.stringify({ version: 1, messageId: trimmed })}\n`;
-  if (Buffer.byteLength(serialized, "utf8") > MAX_FORK_POINT_FILE_BYTES) return false;
-  try {
-    atomicWriteFile(file, serialized);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function clearPendingForkPoint(stateDir: string | undefined, sourceSessionId: unknown): void {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
-  if (!file) return;
-  try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
-}
-
-/** Reads and unlinks a staged checkpoint fork point for `sourceSessionId`, failing closed on corruption. */
-export function consumePendingForkPoint(
-  stateDir: string | undefined,
-  sourceSessionId: unknown,
-  log: (message: string) => void = () => {},
-): PendingForkPointResult {
-  const file = pendingForkPointFile(stateDir, sourceSessionId);
-  if (!file) return { kind: "none" };
-  const read = readBoundedRegularFile(file, MAX_FORK_POINT_FILE_BYTES);
-  if (!read.ok) {
-    if (read.reason === "missing") return { kind: "none" };
-    log("could not read pending fork point; refusing tip-fork fallback");
-    try { unlinkSync(file); } catch { /* Best effort. */ }
-    return { kind: "corrupt" };
-  }
-  try {
-    const parsed = pendingForkPointSchema.parse(JSON.parse(read.content));
-    const trimmed = parsed.messageId.trim();
-    return trimmed.length > 0 ? { kind: "point", messageId: trimmed } : { kind: "corrupt" };
-  } catch {
-    log("could not parse pending fork point; refusing tip-fork fallback");
-    return { kind: "corrupt" };
-  } finally {
-    try { unlinkSync(file); } catch { /* Best effort. */ }
-  }
-}
 
 function serializeBoundedInstructionRecord(record: unknown): string | null {
   const serialized = `${JSON.stringify(record)}\n`;
@@ -1082,8 +1014,6 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
 }
 /** `agy acp` first shipped in 1.5.0. */
 export const MIN_AGY_ACP_VERSION = [1, 5, 0] as const;
-/** `agy acp` per-turn `session/fork` (`_meta.jetbrains.air.fork`) first shipped in 1.5.28. */
-export const MIN_AGY_CHECKPOINT_FORK_VERSION = [1, 5, 28] as const;
 const STDERR_HOLD_MS = 5_000;
 
 type Json = Record<string, any>;
@@ -1100,7 +1030,7 @@ export function createInstructionStore(
   log: (message: string) => void = () => {},
 ): InstructionStore {
   const memory = new Map<string, string>();
-  const fileFor = (sessionId: string) => (dir && SESSION_ID_PATTERN.test(sessionId) ? join(dir, `${sessionId}.json`) : undefined);
+  const fileFor = (sessionId: string) => (dir && isSafeProxyStateId(sessionId) ? join(dir, `${sessionId}.json`) : undefined);
   return {
     get(sessionId) {
       if (memory.has(sessionId)) return memory.get(sessionId);
@@ -1150,7 +1080,7 @@ export function pruneInstructionStore(dir: string, appDataDir: string, now = Dat
   const conversationsDir = join(appDataDir, "conversations");
   for (const name of names) {
     const sessionId = name.endsWith(".json") ? name.slice(0, -5) : undefined;
-    if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) continue;
+    if (!sessionId || !isSafeProxyStateId(sessionId)) continue;
     const file = join(dir, name);
     try {
       const stat = lstatSync(file);
@@ -1187,24 +1117,6 @@ export function extractSystemInstructions(text: unknown): string | undefined {
   const inner = trimmed.slice(INSTRUCTIONS_OPEN.length, trimmed.length - INSTRUCTIONS_CLOSE.length);
   const instructions = inner.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
   return instructions.trim() ? instructions : undefined;
-}
-
-/** Adds `agy`'s per-turn fork point (`_meta.jetbrains.air.fork.messageId`), preserving other `_meta` keys. */
-export function withForkPoint(meta: unknown, messageId: string): Json {
-  const base: Json = isPlainObject(meta) ? meta : {};
-  const jetbrains: Json = isPlainObject(base.jetbrains) ? base.jetbrains : {};
-  const air: Json = isPlainObject(jetbrains.air) ? jetbrains.air : {};
-  const fork: Json = isPlainObject(air.fork) ? air.fork : {};
-  return {
-    ...base,
-    jetbrains: {
-      ...jetbrains,
-      air: {
-        ...air,
-        fork: { ...fork, messageId },
-      },
-    },
-  };
 }
 
 /** Adds an agy system-prompt append to `_meta`, leaving one the client already set. */

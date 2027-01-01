@@ -21,6 +21,7 @@ const closed = new Promise(resolve => child.once('close', resolve));
 const pending = new Map();
 let id = 0;
 let response = '';
+let lastMessageId = null;
 child.stderr.resume(); // Do not copy vendor diagnostics or account details into public output.
 const lines = createInterface({ input: child.stdout });
 lines.on('line', line => {
@@ -31,6 +32,13 @@ lines.on('line', line => {
   if (message.method === 'session/update') {
     const update = message.params?.update;
     if (update?.sessionUpdate === 'agent_message_chunk') response += update.content?.text ?? '';
+    if (
+      (update?.sessionUpdate === 'agent_message_chunk' || update?.sessionUpdate === 'agent_thought_chunk') &&
+      typeof update.messageId === 'string' &&
+      update.messageId.trim().length > 0
+    ) {
+      lastMessageId = update.messageId.trim();
+    }
   }
   if (message.method && message.id !== undefined) {
     // Fail closed: this smoke test never authorizes tools or filesystem access.
@@ -83,9 +91,49 @@ try {
     console.log('Independent sessions and session load passed.');
   }
   if (process.argv.includes('--prompt')) {
+    response = '';
     const result = await request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: 'Reply with exactly ACP_OK. Do not use tools.' }] });
     assert.equal(result.stopReason, 'end_turn');
     assert.match(response, /ACP_OK/);
+  }
+  if (process.argv.includes('--fork')) {
+    response = '';
+    lastMessageId = null;
+    const t1 = await request('session/prompt', {
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text: 'Remember the codeword CEDAR_41 and reply with exactly CEDAR_41. Do not use tools.' }],
+    });
+    assert.equal(t1.stopReason, 'end_turn');
+    const cp1 = lastMessageId;
+    assert.ok(cp1, 'Turn 1 did not emit a messageId checkpoint.');
+
+    response = '';
+    lastMessageId = null;
+    const t2 = await request('session/prompt', {
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text: 'Now remember a second codeword MAPLE_89 and reply with exactly MAPLE_89. Do not use tools.' }],
+    });
+    assert.equal(t2.stopReason, 'end_turn');
+    const cp2 = lastMessageId;
+    assert.ok(cp2 && cp2 !== cp1, 'Turn 2 did not emit a distinct messageId checkpoint.');
+
+    const forked = await request('session/fork', {
+      sessionId: session.sessionId,
+      cwd,
+      mcpServers: [],
+      _meta: { jetbrains: { air: { fork: { messageId: cp1 } } } },
+    });
+    assert.ok(forked.sessionId && forked.sessionId !== session.sessionId, 'Checkpoint session/fork did not return a new sessionId.');
+
+    response = '';
+    const check = await request('session/prompt', {
+      sessionId: forked.sessionId,
+      prompt: [{ type: 'text', text: 'List every codeword you remember from earlier in this conversation, separated by spaces. Do not use tools.' }],
+    });
+    assert.equal(check.stopReason, 'end_turn');
+    assert.match(response, /CEDAR_41/, `Forked session forgot Turn 1 codeword: ${response}`);
+    assert.doesNotMatch(response, /MAPLE_89/, `Forked session retained Turn 2 codeword: ${response}`);
+    console.log(`Checkpoint fork passed (${cp1} -> ${forked.sessionId}).`);
   }
   console.log('ACP initialization, session creation' + (process.argv.includes('--prompt') ? ', and prompt passed.' : ' passed.'));
 } finally {

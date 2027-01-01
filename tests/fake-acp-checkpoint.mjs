@@ -1,7 +1,20 @@
 // Fake agy ACP agent for checkpoint forking integration tests.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+
+function flag(names, fallback) {
+  for (const name of names) {
+    const index = process.argv.indexOf(name, 2);
+    if (index >= 0 && process.argv[index + 1] !== undefined) return process.argv[index + 1];
+  }
+  return fallback;
+}
+const geminiDir = resolve(homedir(), flag(['--gemini_dir', '--gemini-dir'], '.gemini'));
+const appData = flag(['--app_data_dir', '--app-data-dir'], 'antigravity-cli');
+const appDataDir = isAbsolute(appData) ? appData : join(geminiDir, appData);
 
 const version = process.env.FAKE_AGY_VERSION || '1.6.7';
 if (process.argv.includes('--version')) {
@@ -98,6 +111,45 @@ createInterface({ input: process.stdin }).on('line', line => {
         jsonrpc: '2.0',
         method: 'session/update',
         params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'only-thought' }, messageId: 'step-4' } },
+      });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text.includes('turn-auto-compact')) {
+      const transcriptPath = join(appDataDir, 'brain', sid, '.system_generated', 'logs', 'transcript.jsonl');
+      mkdirSync(dirname(transcriptPath), { recursive: true });
+      appendFileSync(transcriptPath, `${JSON.stringify({ type: 'CHECKPOINT', status: 'DONE', step_index: 5, input_tokens: 40000, output_tokens: 1000 })}\n`);
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after-auto-compact' }, messageId: 'step-12' } },
+      });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text.trim() === '/compact') {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Nothing to compact yet.' }, messageId: 'step-99' } },
+      });
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text.includes('turn-provider-error')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'partial thought' }, messageId: 'step-err' } },
+      });
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'synthetic prompt failure' } });
+      return;
+    }
+    if (text.includes('turn-api-error-404')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ NOT_FOUND (code 404): Requested entity was not found.' }, messageId: 'step-404' } },
       });
       send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
       return;

@@ -64,7 +64,12 @@ resumes, forks, changes accounts, or shuts down.
   failures preserve BB's cached model catalog),
   `sessionInstructions`, `recordNativeModes`/`presentModeControlMessage`, then
   `backgroundTasks`, `closeOpenAssistantStream`, `quotaLimits`,
-  `autoCompactionTracker`, and per-turn checkpoint attachment (`applyTurnCheckpoints`, recording step-keyed `messageId` from `agent_message_chunk`/`agent_thought_chunk` onto `turn.boundary` and interrupted `thread/stop` replies). `host.ts` also rewrites `initialize` `capabilities.fork` to `"checkpoint"` (unless `BB_AGY_ACP_PROXY=0` is set in the bridge env), serializes concurrent `thread/fork` calls per `sourceProviderThreadId`, clears stale fork files before tip forks, stages `sourceProviderCheckpointId` into `pending/fork-<sourceSessionId>.json` (failing closed with `-32003` if unproxied, live source is unproxied, or staging fails), strips `sourceProviderCheckpointId` before forwarding to the SDK bridge, and forwards `requirement: "thread_rewind"` to `maintenance.ts` (`agy 1.5.28+`). Running `profileBindings` before settling pending
+  `checkpointFork` (`checkpoint-fork.ts`), and `autoCompactionTracker`.
+  Running `checkpointFork` after `quotaLimits` and before
+  `autoCompactionTracker` ensures failed quota/API notices omit
+  `providerCheckpointId` while mid-turn synthetic auto-compaction items never
+  strip a real turn's checkpoint. `host.ts` also forwards
+  `requirement: "thread_rewind"` to `maintenance.ts` (`agy 1.5.28+`). Running `profileBindings` before settling pending
   policy and `sessionInstructions` ensures a reply rewritten into `STATE_ERROR`
   or `MISMATCH` discards pending policy and does not commit `liveThreads` or
   drop `releasedThreads` before BB retries. Request-form `thread/stop` and
@@ -116,7 +121,24 @@ resumes, forks, changes accounts, or shuts down.
   to native BB SDK `emitPromptTokenUsage` (`agy 1.5.31+` `result.usage`) when
   observed and falling back to completed `PLANNER_RESPONSE` token counts on
   older BB or CLI releases without double-reading the file.
-- `acp-proxy.ts` owns restore, tip and checkpoint fork (`writePendingForkPoint`/`consumePendingForkPoint`/`clearPendingForkPoint`, forwarding `_meta.jetbrains.air.fork: { messageId }` on `agy 1.5.28+` native `session/fork` without leaking it into `openInProject`'s `session/resume`, and failing closed with `-32003` on older CLIs, SQLite fallback, or corrupt staged files), instruction persistence and refresh
+- `checkpoint-fork.ts` (zero `as any`, checked by `scripts/check-release.mjs`)
+  owns mid-session checkpoint tracking and checkpoint-fork staging across the
+  host bridge and ACP proxy: `createCheckpointForkController` (wired into
+  `host.ts`'s `ThreadLifecycle` registry) rewrites `initialize`
+  `capabilities.fork` to `"checkpoint"` (unless `BB_AGY_ACP_PROXY=0`), extracts
+  step-keyed `messageId` from `agent_message_chunk`/`agent_thought_chunk`,
+  tracks real manual `/compact` turns via `item.open` on the compaction channel
+  (never dropping checkpoints on mid-turn auto-compaction and clearing state on
+  `provider.error` with `settlesTurn: true`), attaches `providerCheckpointId`
+  on non-failed, non-compaction `turn.boundary` deltas and `intent: "interrupt"`
+  `thread/stop` replies (never `intent: "release"`), serializes concurrent
+  `thread/fork` calls per `sourceProviderThreadId`, rejects invalid/non-string
+  checkpoints with `-32602`, stages `pending/fork-<sourceSessionId>.json`
+  (`0600`, 16 KiB cap) while failing closed with `-32003` when unproxied or
+  unstageable, and exports `consumePendingForkPoint` and `withForkPoint` for
+  `acp-proxy.ts`.
+- `acp-proxy.ts` owns restore, tip and checkpoint fork (consuming staged fork
+  points from `checkpoint-fork.ts`, forwarding `_meta.jetbrains.air.fork: { messageId }` on `agy 1.5.28+` native `session/fork` without leaking it into `openInProject`'s `session/resume`, and failing closed with `-32003` on older CLIs, SQLite fallback, or corrupt staged files), instruction persistence and refresh
   (capturing `session/new` `_meta` instructions, falling back to
   `<system_instructions>` lifting, and enforcing the shared 4 MiB serialized
   UTF-8 byte ceiling on both reads and writes), worker env coordination in

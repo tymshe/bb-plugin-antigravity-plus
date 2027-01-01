@@ -8,9 +8,9 @@ import {
 import {
   isAgyVersionOlderThan,
   MIN_AGY_ACP_VERSION,
-  MIN_AGY_CHECKPOINT_FORK_VERSION,
   parseAgyVersion,
 } from "./acp-proxy.ts";
+import { MIN_AGY_CHECKPOINT_FORK_VERSION } from "./checkpoint-fork.ts";
 import { resolveAntigravityCommand } from "./cli.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 
